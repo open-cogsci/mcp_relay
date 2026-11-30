@@ -1,7 +1,7 @@
 """Reusable Qt widget for the relay agent.
 
 App-agnostic: pass your server providers and a state file; the widget handles
-pairing (code entry), connect/disconnect, unpairing, status and a small log.
+pairing (code entry), connect/disconnect, unpairing and status.
 
     widget = RelayWidget(relay_url="https://relay.example.com",
                          providers={"opensesame": my_provider},
@@ -10,29 +10,17 @@ pairing (code entry), connect/disconnect, unpairing, status and a small log.
 ``relay_url`` is deployment configuration (set once by the embedding app,
 e.g. from a command-line flag); the user never sees or edits it.
 
-Each provider may carry optional metadata that drives this widget (see
-``mcp_relay.agent.servers``): ``display_name`` (human-readable label on the
-toggle button; the protocol name goes to the tooltip), ``enabled`` (initial
-toggle state; default True) and ``args_provider`` (callable invoked when the
-server is *enabled* -- at widget initialization for servers that start
-enabled, and anew on every later enable, e.g. to pop a folder-selection
-dialog). The resolved arguments are cached and reused for every session until
-the server is disabled again. Enabling happens on the GUI thread, so an
-``args_provider`` may show a Qt dialog directly; use
-``call_on_gui_thread(fn)`` only if it might run on another thread (it runs
-``fn`` inline when already on the GUI thread). The toggle buttons let the
-user enable/disable servers at runtime; while connected the new set is sent
-to the relay in a "servers" frame, otherwise it applies on the next connect.
-
-Each server's toggle is a simple two-line column: a QCheckBox showing
-the provider's ``display_name`` (the qtawesome circle icons stand in for
-the checkbox's own square) and, below it, the provider's ``status_message``
-on a smaller, muted line indented to line up with the name ("Click to
-enable" while disabled and "Click to disable" while enabled by default;
-the in-process kind instead forwards the live ``MCPServer``'s own
-``status_message`` property whenever a relay session is open). The widget
-pulls that property on a short GUI-thread poll, so an in-process status
-property must be a cheap read of thread-safe state.
+Each provider may carry optional metadata (see ``mcp_relay.agent.servers``):
+``display_name`` (human-readable; the protocol name stays in the relay URL),
+``args_provider`` (callable returning start arguments, e.g. a folder-
+selection dialog; it is called lazily, when the server is *first used*, and
+the result is cached until reconfigured) and ``args_description`` (formats
+the resolved arguments for the widget's Reconfigure row). Every provider is
+advertised to the relay from the start -- the chat's own UI decides which
+servers it talks to, so the widget offers no per-server toggles; servers
+configured with arguments get a Reconfigure row instead (see
+:meth:`_on_reconfigure_clicked`), which asks for them anew on the server's
+next use.
 
 The agent runs on its own QThread with its own asyncio loop; all cross-thread
 communication goes through Qt signals, so the widget is safe to use from the
@@ -58,8 +46,22 @@ The "fatal" state (the connection was lost, e.g. because another agent
 connected or because of a network error) mirrors the "disconnected" state --
 Connect retries, Unpair works while paired -- except that its status text
 explains what happened; the agent never reconnects automatically from it.
+
+Next to the manual flow above, the widget embeds the chat application itself
+(LibreChat/SigmundAI) as a browser above its controls (``ChatBrowser``, see
+browser.py). The chat then drives the state machine automatically:
+
+    not logged in  -> controls hidden, only the chat is shown
+    login          -> controls appear; Connect (paired) or NEEDS_PAIRING
+    NEEDS_PAIRING  -> the chat is scraped for a pairing code (XXXX-XXXX);
+                     a detected code is entered and redeemed automatically
+    Reconfigure    -> a server configured with arguments forgets its cached
+                     arguments and its live sessions are closed, so the
+                     chat's next use asks for them anew
+    logout         -> Disconnect (credentials kept), controls hidden again
+    Disconnect / Disconnect & Unpair -> the chat is logged out as well, so
+                     the browser and the controls stay roughly in lockstep
 """
-import os
 import asyncio
 import logging
 import queue
@@ -68,41 +70,42 @@ import threading
 import qtawesome as qta
 from pathlib import Path
 
-from qtpy.QtCore import (QMetaObject, QObject, QSize, Qt, QThread, QTimer,
+from qtpy.QtCore import (QMetaObject, QObject, Qt, QThread, QTimer,
                          Signal, Slot)
-from qtpy.QtWidgets import (QApplication, QCheckBox, QHBoxLayout, QLabel,
-                            QLineEdit, QMessageBox, QPlainTextEdit,
+from qtpy.QtGui import QPalette
+from qtpy.QtWidgets import (QApplication, QHBoxLayout, QLabel,
+                            QLineEdit, QMessageBox,
                             QPushButton, QVBoxLayout, QWidget)
-from qtpy.QtGui import QPalette, QPixmap
 
+from .browser import ChatBrowser
 from .client import Fatal, RelayClient
 from .credentials import (DEFAULT_STATE_FILE, PairingError, delete_state,
                           load_state, redeem_pairing_code, save_state)
-from .servers.base import STATUS_MESSAGE_DISABLED, STATUS_MESSAGE_ENABLED
 
 log = logging.getLogger("relay-agent")
 ICONS = {
-    'enabled': 'mdi6.toggle-switch',
-    'disabled': 'mdi6.toggle-switch-off-outline',
-    # 'enabled': 'mdi6.checkbox-marked-circle',
-    # 'disabled': 'mdi6.checkbox-blank-circle-outline',
     'connect': 'mdi6.play',
     'disconnect': 'mdi6.stop',
-    'unpair': 'mdi6.close'
+    'unpair': 'mdi6.close',
+    'reconfigure': 'mdi6.cog'
 }
 
 # The remote chat application the relay connects to, as one marked-up link;
 # defined once so every user-facing status text shows the same URL.
 CHAT_LINK = '<a href="https://chat.sigmundai.eu">chat.sigmundai.eu</a>'
 
+# The chat application embedded in the widget's browser, as a plain URL.
+DEFAULT_CHAT_URL = "https://chat.sigmundai.eu"
+
 # The states the widget can be in. The three primary user states are
 # "disconnected", "needs_pairing" and "connected"; the rest are auxiliary.
 STATES = ("disconnected", "needs_pairing", "connecting", "connected", "fatal")
 
 # The text shown on the status label for each state ("RelayWidget._status_text"
-# is simply this lookup). The "fatal" state mirrors the "disconnected" state
-# except for its status text, which explains that the connection was lost; the
-# agent never reconnects automatically after it (see the state machine above).
+# appends the supported-servers sentence to the "connected" one). The "fatal"
+# state mirrors the "disconnected" state except for its status text, which
+# explains that the connection was lost; the agent never reconnects
+# automatically after it (see the state machine above).
 STATUS_TEXTS = {
     "disconnected": f"Not connected to {CHAT_LINK}",
     "needs_pairing": (f"Enable the get-pairing-code tool in {CHAT_LINK} "
@@ -112,14 +115,6 @@ STATUS_TEXTS = {
     "fatal": (f"Connection to {CHAT_LINK} was lost. This may be because "
               f"another agent connected or because of a network error."),
 }
-
-# How often (ms) the GUI thread polls the providers' status_message
-# properties. A status_message is a simple property (pull, no "changed"
-# event), and a live in-process server's status can change at any time -- e.g.
-# because a tool call ran -- so the widget refreshes the toggle buttons on
-# this timer, next to the refreshes on every state change. See
-# RelayWidget._refresh_status_messages.
-STATUS_POLL_INTERVAL_MS = 1000
 
 
 class _GuiDispatcher(QObject):
@@ -177,17 +172,16 @@ def _gui_dispatcher() -> _GuiDispatcher:
 def call_on_gui_thread(fn):
     """Run ``fn()`` on the GUI thread and block the calling thread until it returns.
 
-    ``args_provider`` callables run when a server is enabled -- usually on the
-    GUI thread already (from the widget's toggle buttons), in which case this
-    helper simply calls ``fn()`` inline. When called from a non-GUI thread (a
-    CLI agent, or the agent's asyncio thread via ``create()``), the callable is
-    marshaled to the GUI thread through the process-wide dispatcher::
+    ``args_provider`` callables run on the agent's worker thread (when a
+    session is created), so a dialog inside one must marshal through this
+    helper; on the GUI thread itself it simply calls ``fn()`` inline::
 
-        StdioServerProvider("files", [fs_bin], args_provider=lambda: call_on_gui_thread(pick_folder))
+        StdioServerProvider("files", [fs_bin],
+                            args_provider=lambda: call_on_gui_thread(pick_folder))
 
     Works even before/without a RelayWidget, as long as a QApplication exists.
     Returns ``fn``'s result in the calling thread; re-raises whatever ``fn``
-    raises there (e.g. "user cancelled"), which fails the enable / session.
+    raises there (e.g. "user cancelled"), which fails that one session.
     """
     app = QApplication.instance()
     if app is None:
@@ -263,97 +257,63 @@ class _AgentThread(QThread):
                 pass  # the loop was closed as the thread exited: nothing to stop
 
 
-class _ServerToggleRow(QWidget):
-    """One server's toggle: a QCheckBox (toggle icon + display name) with the
-    provider's status_message on a smaller, muted line below.
+class _ReconfigureRow(QWidget):
+    """One row for a server that takes start arguments: the server's display
+    name with its current configuration in small print, and a Reconfigure
+    button that forgets the cached arguments and closes the server's live
+    sessions, so its next use asks for them anew (see
+    RelayWidget._on_reconfigure_clicked).
 
-    Deliberately assembled from stock widgets -- no custom painting, no
-    manual size calculations: the checkbox keeps its native keyboard
-    handling, hover and accessible checked state, and the QLabel lays the
-    status text out natively (wrapping included). The qtawesome circle icon
-    handed to :meth:`set_icon` stands in for the checkbox's own square
-    indicator (hidden with a one-line stylesheet), and the status line is
-    indented to line up with the checkbox text.
+    The configuration line is the provider's own ``args_description`` of its
+    resolved arguments (the widget never needs to know what the arguments
+    mean), or a generic "first use" hint while they are unresolved. Built
+    from stock widgets; the small print uses muted styling.
     """
 
-    toggled = Signal(bool)  # re-emitted from the internal checkbox
+    reconfigure_clicked = Signal(str)  # the provider's protocol name
 
-    _ICON_TEXT_GAP = 10  # px added after the icon when indenting the status line
-
-    def __init__(self, label: str, parent=None):
+    def __init__(self, name: str, parent=None):
         super().__init__(parent)
-        self._status = ""
-        self._check = QCheckBox(label, self)
-        # One style rule, not custom painting: only the checkbox's own square
-        # goes away, so the set_icon() circle is the single visible indicator.
-        self._check.setStyleSheet("QCheckBox::indicator { width: 0; height: 0; }")
-        self._check.toggled.connect(self.toggled.emit)
-        self._status_label = QLabel(self)
-        self._status_label.setWordWrap(True)
-        self._status_label.hide()  # only shown once a status message is set
-        self._status_label.setForegroundRole(QPalette.ColorRole.PlaceholderText)
-        font = self._status_label.font()
+        self.name = name  # the provider's protocol name (the row's key)
+        self._config = ""  # the small-print configuration text
+        self._name_label = QLabel(self)
+        self._config_label = QLabel(self)
+        self._config_label.setWordWrap(True)
+        self._config_label.setForegroundRole(QPalette.ColorRole.PlaceholderText)
+        font = self._config_label.font()
         pt = font.pointSizeF()
         if pt > 0:
             font.setPointSizeF(max(7.0, pt * 0.85))
         elif font.pixelSize() > 0:
             font.setPixelSize(max(9, int(font.pixelSize() * 0.85)))
-        self._status_label.setFont(font)
-        row = QVBoxLayout(self)
+        self._config_label.setFont(font)
+        self._btn = QPushButton("Reconfigure")
+        self._btn.setIcon(qta.icon(ICONS['reconfigure']))
+        self._btn.clicked.connect(lambda: self.reconfigure_clicked.emit(self.name))
+        sub = QVBoxLayout()
+        sub.setContentsMargins(0, 0, 0, 0)
+        sub.setSpacing(0)
+        sub.addWidget(self._name_label)
+        sub.addWidget(self._config_label)
+        row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(0)
-        row.addWidget(self._check)
-        row.addWidget(self._status_label)
+        row.addLayout(sub, 1)
+        row.addWidget(self._btn)
 
-    # -- checkbox passthrough -----------------------------------------------
-
-    def text(self) -> str:
-        """The checkbox label: the server's display name."""
-        return self._check.text()
-
-    def isChecked(self) -> bool:
-        return self._check.isChecked()
-
-    def setChecked(self, checked: bool) -> None:
-        """Set the checked state. ``blockSignals()`` on this row works as
-        expected: the row re-emits only its own ``toggled`` signal to the
-        outside world, and that emission respects the block."""
-        self._check.setChecked(bool(checked))
-
-    def setToolTip(self, text) -> None:
-        super().setToolTip(text)
-        self._check.setToolTip(text)  # child widgets do not inherit tooltips
-
-    def set_icon(self, icon, size: QSize | None = None) -> None:
-        """Show ``icon`` as the visible indicator (optionally at ``size``).
-
-        Also re-indents the status line so it keeps lining up with the
-        checkbox text whatever the icon size.
-        """
-        if size is not None:
-            self._check.setIconSize(size)
-        self._check.setIcon(icon)
-        self._status_label.setIndent(
-            self._check.iconSize().width() + self._ICON_TEXT_GAP)
-
-    # -- status ----------------------------------------------------------------
-
-    def status_message(self) -> str:
-        """The status text currently shown below the checkbox."""
-        return self._status
-
-    def set_status_message(self, message: str) -> None:
-        """Show ``message`` on the small second line; a no-op when unchanged.
-
-        An empty message clears the line: the label is hidden, so no blank
-        gap remains in the layout.
-        """
-        message = "" if message is None else str(message)
-        if message == self._status:
-            return
-        self._status = message
-        self._status_label.setText(message)
-        self._status_label.setVisible(bool(message))
+    def refresh_from(self, provider) -> None:
+        """Update the row's texts from the provider's current state."""
+        self._name_label.setText(getattr(provider, "display_name", None)
+                                 or self.name)
+        if getattr(provider, "args_resolved", False):
+            args = provider.resolved_args
+            describe = getattr(provider, "args_description", None)
+            config = describe(args) if callable(describe) else str(args)
+        else:
+            config = "Asks for its settings the first time it is used"
+        if config != self._config:
+            self._config = config
+            self._config_label.setText(config)
+            self._config_label.setVisible(bool(config))
 
 
 class RelayWidget(QWidget):
@@ -362,24 +322,32 @@ class RelayWidget(QWidget):
     ``relay_url`` is fixed at construction (config, not user input). The
     pairing-code row is only shown while the state is "needs_pairing".
 
-    One toggle row per registered provider shows its ``display_name`` with
-    the provider's ``status_message`` in small print below (the "Click to ..."
-    defaults, or live status while an in-process session runs) and
-    enables/disables the server at runtime (``set_server_enabled`` does the
-    same programmatically). Emits ``state_changed(str)`` with one of
-    ``STATES`` whenever the user-facing state changes, and
-    ``servers_changed(list[str])`` with the enabled protocol names whenever a
-    toggle changes; read the current ones via ``.state`` / ``.enabled_servers()``.
+    The chat at ``chat_url`` (default: SigmundAI) is shown above the controls
+    and drives the flow automatically: while its user is not logged into the
+    chat, only the chat is visible; on login the controls appear and the
+    agent connects (or moves to "needs_pairing"), pairing codes appearing in
+    the chat are entered and redeemed automatically, and on logout the agent
+    disconnects (credentials kept). The sync runs both ways: Disconnect and
+    Disconnect & Unpair log the chat out as well, so the browser and the
+    controls stay roughly in lockstep. Every provider is advertised from
+    construction; providers configured with ``args_provider`` get a
+    Reconfigure row (see :meth:`_on_reconfigure_clicked`).
+    ``browser_profile_dir`` selects the browser profile, where cookies persist
+    so the login survives restarts; give every embedding application its own
+    directory, because Chromium locks it while running.
+
+    Emits ``state_changed(str)`` with one of ``STATES`` whenever the
+    user-facing state changes; read the current one via ``.state``.
     """
 
     state_changed = Signal(str)
     pair_done = Signal(bool, str)
-    servers_changed = Signal(list)
     switch_to_sigmund_2 = Signal()
 
     def __init__(self, parent=None, *, relay_url: str, providers: dict,
                  state_file=DEFAULT_STATE_FILE, device_name: str | None = None,
-                 auto_connect: bool = True):
+                 auto_connect: bool = True, chat_url: str = DEFAULT_CHAT_URL,
+                 browser_profile_dir=None):
         super().__init__(parent)
         if not relay_url:
             raise ValueError("relay_url is required (the relay's base URL; "
@@ -390,23 +358,23 @@ class RelayWidget(QWidget):
         self._providers = dict(providers)
         self._state_file = Path(state_file)
         self._device_name = device_name or socket.gethostname()
+        self._auto_connect = bool(auto_connect)
+        self._chat_url = chat_url
+        self._browser_profile_dir = browser_profile_dir
         self._thread: _AgentThread | None = None
         self._credentials: dict | None = None
         self._state = "disconnected"
         self._stop_requested = False
+        self._pairing_in_flight = False  # a pairing redemption is running
+        self._auto_pairing = False  # the current redemption was auto-detected
         self._build_ui()
         self.pair_done.connect(self._on_pair_done)
-        # Providers' status messages are pull-based (plain properties) and a
-        # live in-process server's can change whenever a tool runs, so next to
-        # refreshing on every state change the widget also polls them on a
-        # short GUI-thread timer (see _refresh_status_messages).
-        self._status_timer = QTimer(self)
-        self._status_timer.setInterval(STATUS_POLL_INTERVAL_MS)
-        self._status_timer.timeout.connect(self._refresh_status_messages)
-        self._status_timer.start()
         self._credentials = load_state(self._state_file)
         self._refresh()
-        if self._credentials and auto_connect:
+        # Connect right away when the browser restored a logged-in session
+        # from its persistent profile; otherwise the login transition
+        # connects (see _on_browser_login_changed).
+        if self._credentials and self._auto_connect and self._browser.logged_in:
             self.connect_agent()
 
     # -- state -----------------------------------------------------------
@@ -433,70 +401,56 @@ class RelayWidget(QWidget):
         self.setWindowTitle("MCP relay")
         self._layout = QVBoxLayout(self)
         self._layout.setSpacing(10)
-        
-        # Use a small font (80% of the default font) and allow word wrapping on
-        # the button
+
+        # Always visible, also while the user is not logged into the chat:
+        # the way back to the previous Sigmund version.
         self._switch_version_button = QPushButton("Switch back to Sigmund 2")
         self._switch_version_button.setFlat(True)
         font_size = self._switch_version_button.font().pointSize() * 0.8
         self._switch_version_button.setStyleSheet(f"font-size: {font_size}pt; text-decoration: underline;")
         self._switch_version_button.clicked.connect(self.switch_to_sigmund_2.emit)
-        self._layout.insertWidget(0, self._switch_version_button)        
-        
-        pix_label = QLabel()
-        pix_label.setAlignment(Qt.AlignCenter)
-        pixmap = QPixmap(os.path.join(os.path.dirname(__file__),
-                                      'sigmund-full.png'))
-        pix_label.setPixmap(pixmap)
-        self._layout.addWidget(pix_label)
-        
+        self._layout.addWidget(self._switch_version_button)
+
+        # The embedded chat, created up front (its signals drive the state
+        # machine) and added to the layout above the controls. The stretch
+        # factor gives it every remaining pixel of vertical space -- also
+        # inside a dock (QDockWidget sizes itself from the content's size
+        # hints, so ChatBrowser states sane ones; see browser.py).
+        self._browser = ChatBrowser(self, chat_url=self._chat_url,
+                                    profile_dir=self._browser_profile_dir)
+        self._browser.logged_in_changed.connect(self._on_browser_login_changed)
+        self._browser.pairing_code_detected.connect(self._on_browser_pairing_code)
+        self._layout.addWidget(self._browser, 1)
+
+        # The widget's own controls, grouped in one container so they can be
+        # hidden as a whole while the user is not logged into the chat (then
+        # only the chat is visible, see _refresh).
+        self._controls_container = QWidget()
+        controls = QVBoxLayout(self._controls_container)
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setSpacing(10)
+
         self._status_label = QLabel()
         self._status_label.setTextFormat(Qt.RichText)
         self._status_label.setTextInteractionFlags(Qt.TextBrowserInteraction)
         self._status_label.setWordWrap(True)
         self._status_label.setOpenExternalLinks(True)
-        self._layout.addWidget(self._status_label)
+        controls.addWidget(self._status_label)
 
-        # One toggle row per available MCP server: a checkbox (circle icon +
-        # display name) with the provider's status_message in small print
-        # beneath it (protocol name in the tooltip). Its checked state mirrors
-        # provider.enabled, so servers can be turned on and off at runtime
-        # instead of only at initialization.
-        self._servers_container = QWidget()
-        servers_row = QVBoxLayout(self._servers_container)
-        servers_row.setContentsMargins(0, 0, 0, 0)
-        servers_row.addWidget(QLabel("Allow Sigmund to"))
-        self._toggle_buttons: dict[str, _ServerToggleRow] = {}
+        # One reconfigure row per provider that takes start arguments:
+        # the server's display name, its current configuration in small
+        # print (the provider's own args_description of the resolved
+        # arguments, or a "first use" hint while unresolved), and a
+        # Reconfigure button. Providers without an args_provider have
+        # nothing to configure and get no row.
+        self._reconfigure_rows: dict[str, _ReconfigureRow] = {}
         for name, provider in self._providers.items():
-            btn = _ServerToggleRow(getattr(provider, "display_name", None) or name)
-            checked = bool(getattr(provider, "enabled", True))
-            btn.setChecked(checked)
-            btn.set_status_message(self._provider_status_message(provider))
-            btn.set_icon(qta.icon(ICONS['enabled'] if checked else ICONS['disabled']),
-                         QSize(24, 24))
-            tooltip = f"Protocol name: {name}"
-            if getattr(provider, "args_provider", None) is not None:
-                tooltip += "\nStart arguments are requested when you enable this server"
-            btn.setToolTip(tooltip)
-            btn.toggled.connect(lambda checked, n=name: self._on_server_toggled(n, checked))
-            self._toggle_buttons[name] = btn
-            servers_row.addWidget(btn)
-        # Servers that start enabled must ask for their start arguments now,
-        # at initialization, on this (GUI) thread. If that fails (e.g. the
-        # user cancels a folder dialog), the server simply stays disabled and
-        # the toggle reflects that -- the app must not crash at startup.
-        for name, provider in self._providers.items():
-            if getattr(provider, "enabled", True):
-                try:
-                    provider.enabled = True  # asks args_provider (ProviderBase)
-                except Exception as exc:
-                    log.warning("server %r could not be enabled at startup: %s", name, exc)
-                    self._set_provider_flag(provider, False)
-                    btn = self._toggle_buttons[name]
-                    btn.blockSignals(True)  # no toggled handler while the UI is still building
-                    btn.setChecked(False)
-                    btn.blockSignals(False)
-        self._layout.addWidget(self._servers_container)
+            if getattr(provider, "args_provider", None) is None:
+                continue
+            row = _ReconfigureRow(name, self)
+            row.reconfigure_clicked.connect(self._on_reconfigure_clicked)
+            self._reconfigure_rows[name] = row
+            controls.addWidget(row)
 
         # Pairing input, wrapped in a container so it can be shown only
         # when the user actually needs to enter a pairing code.
@@ -510,7 +464,7 @@ class RelayWidget(QWidget):
         self._pair_btn.clicked.connect(self._on_pair_clicked)
         pair_row.addWidget(self._code_edit, 1)
         pair_row.addWidget(self._pair_btn)
-        self._layout.addWidget(self._pair_container)
+        controls.addWidget(self._pair_container)
 
         btn_row = QHBoxLayout()
         self._connect_btn = QPushButton("Connect")
@@ -523,19 +477,43 @@ class RelayWidget(QWidget):
         btn_row.addWidget(self._connect_btn)
         btn_row.addWidget(self._cancel_btn)
         btn_row.addWidget(self._action_btn)
-        self._layout.addLayout(btn_row)        
-        self._layout.addStretch()
+        controls.addLayout(btn_row)
+        controls.addStretch()
+
+        self._layout.addWidget(self._controls_container)
+
+    def _supported_servers_text(self) -> str:
+        """The supported-servers sentence for the "connected" status text:
+        the display names of all registered providers, in registration order.
+
+        "Supported" means the agent exposes them: every provider is always
+        advertised, and the chat decides which servers it talks to.
+        """
+        names = [getattr(p, "display_name", None) or n
+                 for n, p in self._providers.items()]
+        return f"The following MCP servers are supported: {', '.join(names)}"
 
     def _status_text(self) -> str:
-        return STATUS_TEXTS[self._state]
+        text = STATUS_TEXTS[self._state]
+        if self._state == "connected":
+            text = f"{text}. {self._supported_servers_text()}"
+        return text
 
     def _refresh(self) -> None:
         state = self._state
         paired = bool(self._credentials)
         running = self._thread is not None
         self._status_label.setText(self._status_text())
-        self._refresh_status_messages()
-    
+
+        # While the user is not logged into the chat, only the chat is shown:
+        # the controls appear again together with the login.
+        self._controls_container.setVisible(self._browser.logged_in)
+        # The chat is scraped for pairing codes exactly while one is needed.
+        self._browser.set_scanning(state == "needs_pairing")
+        # The reconfigure rows reflect the providers' current configuration.
+        for row in self._reconfigure_rows.values():
+            row.refresh_from(self._providers[row.name])
+
         # pairing input is only visible when a code is actually needed
         self._pair_container.setVisible(state == "needs_pairing")
         self._code_edit.setEnabled(not running)
@@ -564,111 +542,47 @@ class RelayWidget(QWidget):
         else:
             self._action_btn.setVisible(False)
 
-    def _provider_status_message(self, provider) -> str:
-        """The provider's current status message; never raises.
-
-        Providers without a status_message at all (plain provider objects
-        registered without ProviderBase) still get the click-to-enable /
-        click-to-disable defaults, so every toggle button explains itself.
-        """
-        try:
-            message = provider.status_message
-        except Exception:
-            log.exception("reading status_message of provider %r failed; "
-                          "falling back to the default",
-                          getattr(provider, "name", provider))
-            message = None
-        if not isinstance(message, str):
-            message = "" if message is None else str(message)
-        if not message:
-            enabled = bool(getattr(provider, "enabled", True))
-            message = (STATUS_MESSAGE_ENABLED if enabled
-                       else STATUS_MESSAGE_DISABLED)
-        return message
-
-    def _refresh_status_messages(self) -> None:
-        """Push every provider's status_message into its toggle button.
-
-        A status_message is pull-based: an in-process provider reports what
-        its newest *live* MCPServer says right now (see
-        InProcessServerProvider.status_message), so it can change without the
-        widget doing anything. Called on every UI refresh and on
-        self._status_timer.
-        """
-        for name, provider in self._providers.items():
-            btn = self._toggle_buttons.get(name)
-            if btn is not None:
-                btn.set_status_message(self._provider_status_message(provider))
-
     def _append_log(self, text: str) -> None:
         log.info(text)
 
-    # -- server toggles ------------------------------------------------------
+    # -- reconfiguring servers that take start arguments ------------------
 
-    def enabled_servers(self) -> list[str]:
-        """Protocol names of the currently enabled servers, in registration order."""
-        return [name for name, p in self._providers.items() if getattr(p, "enabled", True)]
+    def _on_reconfigure_clicked(self, name: str) -> None:
+        """The user pressed a server's Reconfigure button: forget its cached
+        start arguments and close its live sessions, so the chat's next use
+        of the server opens a fresh session, which asks for them anew (e.g.
+        the folder-selection dialog reappears).
 
-    def set_server_enabled(self, name: str, enabled: bool) -> None:
-        """Enable/disable a server programmatically (same as clicking its toggle)."""
-        if name not in self._providers:
-            raise KeyError(f"unknown server {name!r}; available: {list(self._providers)}")
-        self._toggle_buttons[name].setChecked(bool(enabled))  # fires _on_server_toggled
-
-    def _on_server_toggled(self, name: str, checked: bool) -> None:
-        provider = self._providers[name]
-        btn = self._toggle_buttons[name]
-        try:
-            # ProviderBase.enabled resolves the start arguments when enabling
-            # (each enable asks anew) and raises -- leaving the flag unchanged
-            # -- when e.g. the user cancels the folder dialog.
-            provider.enabled = bool(checked)
-            btn.set_icon(qta.icon(ICONS['enabled'] if checked else ICONS['disabled']))
-        except Exception as exc:
-            log.info("server %r was not enabled: %s", name, exc)
-            self._set_provider_flag(provider, False)
-            btn.blockSignals(True)
-            btn.setChecked(False)
-            btn.blockSignals(False)        
-        self._notify_servers_changed()
-        self._refresh()
-        self.servers_changed.emit(self.enabled_servers())
-
-    @staticmethod
-    def _set_provider_flag(provider, value: bool) -> None:
-        """Set the raw flag without asking for args (used when an enable failed)."""
-        if hasattr(provider, "_enabled"):
-            provider._enabled = bool(value)
-        else:
-            provider.enabled = bool(value)  # plain provider object: no args to ask
-
-    def _notify_servers_changed(self) -> None:
-        """Push the new enabled-set to the relay if the agent is connected.
-
-        Offline this is a no-op: the next hello frame advertises the current
-        set anyway. Old relays ignore the frame.
+        Closing the sessions also fails any pending requests with a
+        "reconfigured" reason, so the chat recovers immediately instead of
+        waiting for the next tool call to fail. Offline there is nothing to
+        close; the invalidated arguments are picked up on the next connect.
         """
+        provider = self._providers[name]
+        provider.invalidate_args()
+        self._append_log(f"Reconfiguring {getattr(provider, 'display_name', name)}")
         thread = self._thread
         loop = getattr(thread, "_loop", None) if thread is not None else None
-        if loop is None:
-            return
-        try:
-            asyncio.run_coroutine_threadsafe(thread._client.update_servers(), loop)
-        except RuntimeError:
-            pass  # loop not running (yet/anymore); the next hello carries the set
+        if loop is not None:
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    thread._client.close_server_sessions(name), loop)
+            except RuntimeError:
+                pass  # loop not running (yet/anymore): args apply on next connect
+        self._refresh()
 
     def call_on_gui_thread(self, fn):
         """Widget-bound alias of the module-level :func:`call_on_gui_thread`.
 
-        ``args_provider`` callables now usually run on the GUI thread (when a
-        server is enabled), in which case you can show a Qt dialog directly;
-        this helper is for the case where the callable runs on another thread
-        (e.g. a CLI agent), e.g.::
+        ``args_provider`` callables run on the agent's worker thread (when a
+        session is created), so dialogs must marshal through this helper,
+        e.g.::
 
             args_provider=lambda: call_on_gui_thread(pick_folder_dialog)
 
         On the GUI thread it just calls ``fn()`` inline. Raises whatever ``fn``
-        raises; a failed enable leaves the server disabled.
+        raises; that one session fails (a "closed" frame) and the next one
+        asks anew.
         """
         return call_on_gui_thread(fn)
 
@@ -708,10 +622,18 @@ class RelayWidget(QWidget):
         thread.start()
 
     def disconnect_agent(self) -> None:
-        """Disconnect but keep the stored credentials -> DISCONNECTED."""
+        """Disconnect but keep the stored credentials -> DISCONNECTED.
+
+        With the embedded chat this also mirrors the user's intent into the
+        browser: the chat is logged out as well (see ChatBrowser.logout), so
+        the two sides stay roughly in lockstep. The browser's own "logged
+        out" notification, once the logout lands, is idempotent -- the agent
+        is stopped already and the browser no-ops when not logged in.
+        """
         self._stop_requested = True
         self._stop_thread()
         self._set_state("disconnected")
+        self._browser.logout()
 
     def _unpair(self, confirm: bool = True) -> None:
         """Disconnect (if running) and remove the stored credentials."""
@@ -731,11 +653,14 @@ class RelayWidget(QWidget):
         self._set_state("disconnected")
 
     def _on_pair_clicked(self) -> None:
+        if self._pairing_in_flight:
+            return  # a redemption is running already (e.g. an auto-detected code)
         code = self._code_edit.text().strip()
         if not code:
             QMessageBox.warning(self, "Pair", "Enter the pairing code.")
             return
         relay = self._relay_url
+        self._pairing_in_flight = True
         self._pair_btn.setEnabled(False)
         self._append_log(f"Redeeming pairing code at {relay} …")
 
@@ -754,6 +679,7 @@ class RelayWidget(QWidget):
         threading.Thread(target=work, daemon=True).start()
 
     def _on_pair_done(self, ok: bool, message: str) -> None:
+        self._pairing_in_flight = False
         self._pair_btn.setEnabled(True)
         self._append_log(message)
         if ok:
@@ -762,8 +688,41 @@ class RelayWidget(QWidget):
             # pairing succeeded -> connect right away (per the state machine)
             if self._state in ("needs_pairing", "disconnected"):
                 self.connect_agent()
+        elif self._auto_pairing:
+            # A code scraped from the chat can simply be stale (e.g. left over
+            # in an older chat message): no modal interruption -- the chat
+            # stays usable and a fresh code is picked up automatically.
+            self._append_log("Asking Sigmund for a fresh code should fix this.")
+            self._auto_pairing = False
         else:
             QMessageBox.warning(self, "Pairing failed", message)
+
+    # -- embedded chat browser ----------------------------------------------
+
+    def _on_browser_login_changed(self, logged_in: bool) -> None:
+        """The chat's login state changed; the chat drives the agent.
+
+        Logged in: the controls appear and the agent connects -- or moves to
+        "needs_pairing" when not paired yet, which also starts scraping the
+        chat for a pairing code. Logged out: the agent disconnects (the
+        credentials are kept) and only the chat remains visible.
+        """
+        self._refresh()  # the controls' visibility follows the login state
+        if not self._auto_connect:
+            return
+        if logged_in:
+            self.connect_agent()
+        else:
+            self.disconnect_agent()
+
+    def _on_browser_pairing_code(self, code: str) -> None:
+        """A pairing code was detected in the chat: enter and redeem it."""
+        if self._state != "needs_pairing" or self._thread is not None:
+            return
+        self._code_edit.setText(code)
+        self._append_log(f"Pairing code detected in the chat: {code}")
+        self._auto_pairing = True
+        self._on_pair_clicked()
 
     # -- thread plumbing ----------------------------------------------------
 
@@ -808,4 +767,5 @@ class RelayWidget(QWidget):
 
     def closeEvent(self, event) -> None:
         self._stop_thread()
+        self._browser.shutdown()  # page before profile, as Chromium wants
         super().closeEvent(event)

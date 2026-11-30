@@ -12,13 +12,10 @@ import stat
 import sys
 import threading
 import time
-
 import pytest
-
 from mcp_relay.agent import (Fatal, MCPServer, InProcessServerProvider,
                              RelayClient, StdioServerProvider, UrlServerProvider,
-                             call_args_provider, check_providers,
-                             enabled_providers, load_state, parse_server_spec,
+                             check_providers, load_state, parse_server_spec,
                              save_state, validate_server_list)
 
 
@@ -62,44 +59,27 @@ def test_validate_server_list():
             validate_server_list(bad)
 
 
-# -- provider metadata: display_name / enabled / args_provider ----------------
+# -- provider metadata: display_name / args_provider / args_description --------
 
 
 def test_provider_metadata_defaults_and_overrides():
     p = StdioServerProvider("hello", ["true"])
     assert p.name == "hello" and p.display_name == "hello"
-    assert p.enabled is True and p.args_provider is None
     assert p.argv == ["true"]
 
     q = UrlServerProvider("remote", "http://x/mcp", display_name="Remote server",
-                          enabled=False, args_provider=lambda: None)
+                          args_provider=lambda: None)
     assert q.display_name == "Remote server"
-    assert q.enabled is False
     assert q.url == "http://x/mcp"
     assert callable(q.args_provider)
 
     r = InProcessServerProvider("inproc", lambda: None, display_name="In process")
-    assert r.display_name == "In process" and r.enabled is True
-
-    # enabled is mutable (the widget toggles it at runtime)
-    q.enabled = True
-    assert q.enabled is True
-
-
-def test_enabled_providers_filters_by_flag():
-    providers = {
-        "a": StdioServerProvider("a", ["true"], enabled=True),
-        "b": StdioServerProvider("b", ["true"], enabled=False),
-        "c": object(),  # plain provider without metadata counts as enabled
-    }
-    assert list(enabled_providers(providers)) == ["a", "c"]
-    providers["b"].enabled = True
-    assert list(enabled_providers(providers)) == ["a", "b", "c"]
+    assert r.display_name == "In process"
 
 
 def test_stdio_args_provider_appends_argv_at_create():
-    """create() uses the arguments resolved at enable-time (cached); it only
-    calls args_provider itself for providers never enabled via the setter."""
+    """create() resolves the start arguments lazily (first use) and caches
+    them for every later session."""
     calls = []
 
     def args():
@@ -108,7 +88,6 @@ def test_stdio_args_provider_appends_argv_at_create():
 
     p = StdioServerProvider("files", ["mcp-server-filesystem"], args_provider=args)
     assert p.argv == ["mcp-server-filesystem"]  # base argv is unchanged
-    # never enabled through the setter -> create() resolves lazily (fallback)
     inst = p.create("sess", send=None, on_exit=lambda s: None)
     assert inst.argv == ["mcp-server-filesystem", "/some/root"]
     assert len(calls) == 1
@@ -127,35 +106,32 @@ def test_stdio_args_provider_appends_argv_at_create():
         p4.create("s3", None, lambda s: None)
 
 
-def test_args_provider_called_on_each_enable_and_cached_until_disabled():
-    """The core of the new semantics: enabling asks for the arguments (anew
-    every time), disabling invalidates them, and create() reuses the cache."""
+def test_args_resolve_lazily_and_invalidate_args_asks_anew():
+    """The lazy-args contract: nothing is asked at construction; ``create()``
+    asks on first use and caches; ``invalidate_args()`` (the widget's
+    Reconfigure button) makes the next use ask anew."""
     calls = []
 
     def args():
         calls.append(len(calls))
         return [f"/root-{len(calls)}"]
 
-    p = StdioServerProvider("files", ["cmd"], enabled=False, args_provider=args)
-    assert calls == []  # construction with enabled=False never asks
-
-    p.enabled = True  # first enable asks
-    assert calls == [0]
+    p = StdioServerProvider("files", ["cmd"], args_provider=args)
+    assert calls == []
+    assert p.args_resolved is False
     assert p.create("s1", None, lambda s: None).argv == ["cmd", "/root-1"]
     assert p.create("s2", None, lambda s: None).argv == ["cmd", "/root-1"]
-    assert len(calls) == 1  # cached: sessions don't re-ask
-
-    p.enabled = False  # disable invalidates
-    assert p.enabled is False
-    p.enabled = True  # re-enable asks anew
-    assert calls == [0, 1]
+    assert calls == [0]  # asked once, cached for every later session
+    p.invalidate_args()  # what Reconfigure does
+    assert p.args_resolved is False
     assert p.create("s3", None, lambda s: None).argv == ["cmd", "/root-2"]
-    assert len(calls) == 2
+    assert calls == [0, 1]  # asked anew after the invalidation
 
 
-def test_failed_enable_leaves_provider_disabled_and_unresolved():
-    """If args_provider raises when enabling (e.g. the user cancels the dialog),
-    the flag is not set and the next enable asks again."""
+def test_failed_args_resolution_keeps_cache_unresolved():
+    """If args_provider raises (e.g. the user cancels the dialog) the failed
+    session is closed by the client; the cache stays unresolved, so the next
+    session asks again."""
     calls = []
 
     def args():
@@ -164,13 +140,25 @@ def test_failed_enable_leaves_provider_disabled_and_unresolved():
             raise RuntimeError("user cancelled")
         return ["/ok"]
 
-    p = StdioServerProvider("files", ["cmd"], enabled=False, args_provider=args)
+    p = StdioServerProvider("files", ["cmd"], args_provider=args)
     with pytest.raises(RuntimeError, match="cancelled"):
-        p.enabled = True
-    assert p.enabled is False
-    p.enabled = True  # asks anew
-    assert p.enabled is True and len(calls) == 2
-    assert p.create("s", None, lambda s: None).argv == ["cmd", "/ok"]
+        p.create("s1", None, lambda s: None)  # the client sends a 'closed' frame
+    assert p.args_resolved is False and p.resolved_args is None
+    assert p.create("s2", None, lambda s: None).argv == ["cmd", "/ok"]
+    assert len(calls) == 2
+
+
+def test_args_description_metadata():
+    """args_description formats the resolved start arguments for the widget's
+    Reconfigure row; it is only ever called with resolved arguments, and
+    resolved_args/args_resolved peek without ever asking."""
+    p = StdioServerProvider("files", ["cmd"], args_provider=lambda: "/root",
+                           args_description=lambda root: f"Access to {root}")
+    assert callable(p.args_description) and not p.args_resolved
+    assert p.resolved_args is None  # peek-only: never asks
+    p.resolve_args()
+    assert p.args_resolved and p.resolved_args == "/root"
+    assert p.args_description(p.resolved_args) == "Access to /root"
 
 
 def test_inprocess_args_provider_becomes_factory_args():
@@ -202,71 +190,36 @@ def test_url_args_provider_appends_path_or_headers():
     assert inst3.url == "http://x/mcp" and inst3.headers == {"A": "1"}
 
 
-# -- provider status messages ----------------------------------------------
+def test_close_server_sessions_stops_only_that_server():
+    """close_server_sessions (the Reconfigure plumbing) pops and stops only
+    the named server's sessions and cleans both indexes; the other servers'
+    sessions are untouched, and a server with no live sessions is a no-op.
+    Without a connection no 'closed' frames go out, but the instances are
+    still stopped."""
 
+    async def main() -> None:
+        client = RelayClient("http://relay.test", "tok",
+                             {"a": StdioServerProvider("a", ["true"]),
+                              "b": StdioServerProvider("b", ["true"])})
 
-def test_status_message_click_to_enable_disable_defaults():
-    """ProviderBase.status_message: the default reflects what clicking the
-    toggle button does, across all supported provider kinds."""
-    p = StdioServerProvider("hello", ["true"], enabled=False)
-    assert p.status_message == "Click to enable"
-    p.enabled = True
-    assert p.status_message == "Click to disable"
-    q = UrlServerProvider("remote", "http://x/mcp", enabled=False)
-    assert q.status_message == "Click to enable"
-    r = InProcessServerProvider("inproc", lambda: None)
-    assert r.status_message == "Click to disable"  # enabled, nothing live yet
+        class FakeInst:
+            def __init__(self):
+                self.stopped = False
 
+            async def stop(self):
+                self.stopped = True
 
-def test_inprocess_provider_surfaces_live_server_status_message():
-    """While a relay session runs, the in-process provider reports the newest
-    live MCPServer's status_message property (the factory runs per session);
-    between sessions (and for servers without the property) it falls back to
-    ProviderBase's "Click to disable".
-    """
-
-    class FakeMCPServer:
-        def __init__(self, message: str):
-            self._message = message
-
-        @property
-        def status_message(self) -> str:
-            return self._message
-
-        def create_initialization_options(self):
-            return object()
-
-        async def run(self, read_stream, write_stream, init_options):
-            # "Serve" until instance.stop() closes the streams below.
-            try:
-                while True:
-                    await read_stream.receive()
-            except Exception:
-                pass
-            finally:
-                with contextlib.suppress(Exception):
-                    await write_stream.aclose()
-
-    made = []
-
-    def factory():
-        made.append(FakeMCPServer(f"session {len(made)}"))
-        return made[-1]
-
-    p = InProcessServerProvider("hello", factory)
-    assert p.status_message == "Click to disable"  # enabled, nothing live yet
-
-    async def main():
-        i1 = p.create("s1", send=None, on_exit=lambda s: None)
-        await i1.start()
-        assert p.status_message == "session 0"
-        i2 = p.create("s2", send=None, on_exit=lambda s: None)
-        await i2.start()
-        assert p.status_message == "session 1"  # newest live session wins
-        await i2.stop()
-        assert p.status_message == "session 0"  # the older session remains
-        await i1.stop()
-        assert p.status_message == "Click to disable"  # nothing live anymore
+        ia, ib = FakeInst(), FakeInst()
+        client.sessions.update({"s1": ia, "s2": ib})
+        client.session_servers.update({"s1": "a", "s2": "b"})
+        await client.close_server_sessions("a")
+        assert "s1" not in client.sessions
+        assert "s1" not in client.session_servers
+        assert set(client.sessions) == {"s2"}  # the other server is untouched
+        await asyncio.sleep(0.05)  # let the background stop task run
+        assert ia.stopped and not ib.stopped
+        await client.close_server_sessions("a")  # no live sessions: no-op
+        assert set(client.sessions) == {"s2"}
 
     asyncio.run(main())
 
@@ -281,18 +234,10 @@ def test_client_ws_url_and_server_names():
     assert c.server_names == ["hello"]
 
 
-def test_client_server_names_follows_enabled_flag():
-    on = StdioServerProvider("on", ["true"])
-    off = StdioServerProvider("off", ["true"], enabled=False)
-    c = RelayClient("http://x/", "tok", {"on": on, "off": off})
-    assert c.server_names == ["on"]
-    off.enabled = True
-    assert c.server_names == ["on", "off"]
-
-
-def test_client_open_frame_for_disabled_or_failing_server_sends_closed():
-    """An 'open' for a disabled server, or whose args_provider raises, must
-    produce a 'closed' frame for that session only -- never an exception.
+def test_client_open_frame_for_unknown_or_failing_server_sends_closed():
+    """An 'open' for a server the agent does not expose, or whose
+    args_provider raises, must produce a 'closed' frame for that session
+    only -- never an exception.
 
     create() runs in a worker thread (asyncio.to_thread) so a blocking
     args_provider (e.g. a GUI dialog) cannot stall the agent's event loop.
@@ -316,48 +261,23 @@ def test_client_open_frame_for_disabled_or_failing_server_sends_closed():
             return ["/root"]
 
         providers = {
-            "off": StdioServerProvider("off", ["true"], enabled=False),
             "boom": StdioServerProvider("boom", ["true"], args_provider=boom),
             "slow": StdioServerProvider("slow", ["true"], args_provider=slow),
         }
         c = RelayClient("http://x/", "tok", providers)
         ws = FakeWs()
-        await c._handle(ws, {"type": "open", "session": "s1", "server": "off"})
-        await c._handle(ws, {"type": "open", "session": "s2", "server": "boom"})
-        await c._handle(ws, {"type": "open", "session": "s3", "server": "nope"})
-        await c._handle(ws, {"type": "open", "session": "s4", "server": "slow"})
+        await c._handle(ws, {"type": "open", "session": "s1", "server": "boom"})
+        await c._handle(ws, {"type": "open", "session": "s2", "server": "nope"})
+        await c._handle(ws, {"type": "open", "session": "s3", "server": "slow"})
         closed = {(f["session"], f["reason"]) for f in sent if f.get("type") == "closed"}
-        assert ("s1", "server 'off' is not enabled on this agent") in closed
-        assert any(s == "s2" and "user cancelled" in r for s, r in closed)
-        assert any(s == "s3" and "not enabled" in r for s, r in closed)
+        assert any(s == "s1" and "user cancelled" in r for s, r in closed)
+        assert any(s == "s2" and "not available" in r for s, r in closed)
         # the slow args_provider really ran off the event-loop thread ...
         assert create_threads and loop_thread not in create_threads
-        # ... and its args were used: 'slow' started (no closed frame for s4)
-        assert not any(s == "s4" for s, _ in closed)
-        assert "s4" in c.sessions
+        # ... and its args were used: 'slow' started (no closed frame for s3)
+        assert not any(s == "s3" for s, _ in closed)
+        assert "s3" in c.sessions
         await c._stop_all()
-
-    asyncio.run(main())
-
-
-def test_client_update_servers_sends_frame_only_when_connected_and_changed():
-    async def main() -> None:
-        sent = []
-
-        class FakeWs:
-            async def send(self, raw: str) -> None:
-                sent.append(raw)
-
-        off = StdioServerProvider("off", ["true"], enabled=False)
-        c = RelayClient("http://x/", "tok", {"on": StdioServerProvider("on", ["true"]), "off": off})
-        assert await c.update_servers() is False  # not connected
-        c._ws = FakeWs()
-        c._advertised = ["on"]
-        assert await c.update_servers() is True and sent == []  # unchanged
-        off.enabled = True
-        assert await c.update_servers() is True
-        assert sent == ['{"type":"servers","servers":["on","off"]}']
-        assert await c.update_servers() is True and len(sent) == 1  # deduped
 
     asyncio.run(main())
 
@@ -373,21 +293,16 @@ def test_run_forever_goes_fatal_and_never_reconnects(monkeypatch):
 
     attempts = []
 
-    def fake_connect(*args, **kwargs):
+    async def fake_connect(self):
         attempts.append(1)
-        raise OSError("connection refused")
+        return "lost"
 
-    states = []
-    monkeypatch.setattr(client_mod, "connect", fake_connect)
-    client = RelayClient("http://x/", "tok",
-                         {"hello": StdioServerProvider("hello", ["true"])},
-                         on_state=states.append)
+    monkeypatch.setattr(client_mod.RelayClient, "_connect_once", fake_connect)
 
-    with pytest.raises(Fatal, match="connection refused"):
-        asyncio.run(client.run_forever())
-
-    assert len(attempts) == 1  # never reconnected on its own
-    assert states == ["connecting", "fatal"]
+    with pytest.raises(Fatal):
+        asyncio.run(RelayClient("http://x/", "tok",
+                                {"hello": StdioServerProvider("hello", ["true"])}).run_forever())
+    assert len(attempts) == 1  # never reconnected
 
 
 def test_stop_is_the_only_clean_exit(monkeypatch):

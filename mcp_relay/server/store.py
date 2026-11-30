@@ -23,9 +23,7 @@ import sqlite3
 import time
 from dataclasses import dataclass
 
-# No 0/O/1/I/L so codes are easy to read aloud and type.
-CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
-CODE_LENGTH = 8  # 31**8 ~ 8.5e11 possibilities
+from mcp_relay.codes import CODE_ALPHABET, CODE_LENGTH  # single source of truth
 CODE_TTL_SECONDS = 600
 DEFAULT_DB = Path.home() / ".config" / "mcp-relay-server" / "relay.db"
 

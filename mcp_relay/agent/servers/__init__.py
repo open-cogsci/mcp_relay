@@ -10,11 +10,9 @@ Three kinds are supported, all behind the same ServerProvider protocol:
 """
 
 from mcp.server import MCPServer
-
 from ..protocol import RESERVED_SERVER_NAMES, SERVER_NAME_RE
-from .base import (ArgsProvider, LocalServerInstance, OnExit, ProviderBase,
-                   STATUS_MESSAGE_DISABLED, STATUS_MESSAGE_ENABLED, SendFrame,
-                   ServerProvider, call_args_provider)
+from .base import (ArgsDescription, ArgsProvider, LocalServerInstance, OnExit,
+                   ProviderBase, SendFrame, ServerProvider, call_args_provider)
 from .inprocess import InProcessServerProvider
 from .stdio import LocalServer, StdioServerProvider, parse_server_spec
 from .url import UrlServerProvider
@@ -33,29 +31,3 @@ def check_providers(providers: dict) -> dict:
             raise ValueError(f"Provider for {name!r} has a different name: "
                              f"{getattr(provider, 'name', None)!r}")
     return providers
-
-
-def enabled_providers(providers: dict) -> dict:
-    """The subset of providers currently enabled (``getattr(p, 'enabled', True)``)."""
-    return {name: p for name, p in providers.items() if getattr(p, "enabled", True)}
-
-
-__all__ = [
-    "MCPServer",
-    "ArgsProvider",
-    "InProcessServerProvider",
-    "LocalServer",
-    "LocalServerInstance",
-    "OnExit",
-    "ProviderBase",
-    "SendFrame",
-    "STATUS_MESSAGE_DISABLED",
-    "STATUS_MESSAGE_ENABLED",
-    "ServerProvider",
-    "StdioServerProvider",
-    "UrlServerProvider",
-    "call_args_provider",
-    "check_providers",
-    "enabled_providers",
-    "parse_server_spec",
-]

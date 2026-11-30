@@ -20,7 +20,7 @@ qtpy = {version = "*", optional = true}
 PyQt6 = {version = "*", optional = true}
 
 [tool.poetry.extras]
-qt = ["qtpy", "PyQt6"]
+qt = ["qtpy", "PyQt6", "PyQt6-WebEngine"]
 
 [tool.poetry.group.dev.dependencies]
 pytest = ">=8"

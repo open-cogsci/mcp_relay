@@ -10,22 +10,17 @@ relay side, so no JSON-RPC id remapping is ever needed.
 Beyond ``name``, providers may carry optional pieces of metadata that drive
 the agent GUI (see ``mcp_relay.agent.widget.RelayWidget``):
 
-* ``display_name`` -- human-readable label for the GUI (the protocol ``name``
-  is limited to ``[A-Za-z0-9_.-]{1,64}`` by SERVER_NAME_RE).
-* ``enabled`` -- whether the server is currently exposed to the relay. The
-  client only advertises enabled providers and sends a "servers" frame when
-  the set changes, so this can be toggled at runtime.
+* ``display_name`` -- human-readable label (the protocol ``name`` is limited
+  to ``[A-Za-z0-9_.-]{1,64}`` by SERVER_NAME_RE).
 * ``args_provider`` -- optional zero-argument callable returning start
   arguments for the server (see :func:`call_args_provider`). It is called
-  when the provider is *enabled* -- at widget initialization for servers that
-  start enabled, and anew every time a server is enabled afterwards -- and
-  the result is cached and reused for every session until the provider is
-  disabled again (see :meth:`ProviderBase.resolve_args`).
-* ``status_message`` -- read-only property shown in small print inside the
-  GUI toggle button, under the ``display_name``: ProviderBase defaults to
-  "Click to enable" while disabled and "Click to disable" while enabled, and
-  InProcessServerProvider overrides it to forward a live MCPServer's own
-  ``status_message`` property while a relay session is open.
+  *lazily*, when the first session is created (see
+  :meth:`ProviderBase.resolve_args`), and the result is cached for every
+  later session until :meth:`ProviderBase.invalidate_args` -- e.g. a
+  folder-selection dialog runs once and its choice is reused.
+* ``args_description`` -- optional callable formatting the *resolved* start
+  arguments for display (e.g. ``lambda root: f"Access to {root}"``); the
+  widget's Reconfigure row shows it next to the server.
 """
 
 from collections.abc import Awaitable, Callable
@@ -39,14 +34,7 @@ OnExit = Callable[[str], None]  # called when an instance exits on its own
 
 # Optional metadata; anything registered as a provider may define these.
 ArgsProvider = Callable[[], Any]  # returns start arguments for the server
-
-# Default status_message texts for the GUI toggle buttons (see
-# ``ProviderBase.status_message``): while disabled the button tells the user
-# what clicking it does; while enabled there is nothing to say -- unless a
-# live in-process server's own status_message takes over (see
-# InProcessServerProvider.status_message).
-STATUS_MESSAGE_ENABLED = "Click to disable"
-STATUS_MESSAGE_DISABLED = "Click to enable"
+ArgsDescription = Callable[[Any], str]  # formats resolved args for display
 
 
 def to_session_message(msg: dict) -> SessionMessage:
@@ -62,14 +50,13 @@ def session_message_to_dict(sm: SessionMessage) -> dict:
 def call_args_provider(provider: Any) -> Any:
     """Call a provider's optional ``args_provider`` and return its result.
 
-    Called by :meth:`ProviderBase.resolve_args` when the provider is enabled
-    (which may happen on the GUI thread, e.g. from the widget's toggle
-    buttons). A provider whose arguments need GUI interaction can simply show
-    a Qt dialog; use ``mcp_relay.agent.call_on_gui_thread`` only when the
-    callable might run on a non-GUI thread (it runs inline on the GUI
-    thread). Raises whatever the callable raises -- the enable then fails and
-    the provider stays disabled, and the client turns a late failure into a
-    failed session (a "closed" frame), never a crashed agent.
+    Called by :meth:`ProviderBase.resolve_args` -- lazily, when the first
+    session is created, on the agent's worker thread. A provider whose
+    arguments need GUI interaction should marshal the dialog through
+    ``mcp_relay.agent.call_on_gui_thread`` (it runs the callable inline when
+    already on the GUI thread). Raises whatever the callable raises: that
+    one session then fails (the client sends a "closed" frame), the cache
+    stays unresolved, and the next session asks anew.
     """
     fn = getattr(provider, "args_provider", None)
     if fn is None:
@@ -83,26 +70,24 @@ _UNRESOLVED = object()  # sentinel: start args not asked yet (None is a valid an
 class ProviderBase:
     """Shared implementation of the optional provider metadata.
 
-    Holds ``display_name`` (defaults to the protocol ``name``), the mutable
-    ``enabled`` flag (default True), the optional ``args_provider`` callable
-    and the read-only ``status_message`` property for the GUI toggle button
-    (see :attr:`status_message`). The three concrete providers inherit from
-    this so the widget can treat them uniformly via getattr().
+    Holds ``display_name`` (defaults to the protocol ``name``) and the optional
+    ``args_provider`` / ``args_description`` callables. The three concrete
+    providers inherit from this so the widget can treat them uniformly.
 
-    Setting ``enabled = True`` asks for the start arguments synchronously in
-    the caller's thread (see :meth:`resolve_args`) and may raise -- e.g. when
-    the user cancels a dialog; the flag is then left unchanged, so a failed
-    enable keeps the server disabled. Setting ``enabled = False`` invalidates
-    the cached arguments, so the next enable asks anew.
+    Start arguments are resolved *lazily* (see :meth:`resolve_args`): the
+    first session after construction -- or after :meth:`invalidate_args`,
+    e.g. the widget's Reconfigure button -- calls ``args_provider`` and
+    caches the result for every later session.
     """
 
     def __init__(self, name: str, display_name: str | None = None,
-                 enabled: bool = True, args_provider: ArgsProvider | None = None):
+                 args_provider: ArgsProvider | None = None,
+                 args_description: ArgsDescription | None = None):
         self._name = name
         self._display_name = display_name or name
         self._args_provider = args_provider
+        self._args_description = args_description
         self._resolved_args = _UNRESOLVED
-        self._enabled = bool(enabled)  # direct assignment: construction never asks for args
 
     @property
     def name(self) -> str:
@@ -115,55 +100,54 @@ class ProviderBase:
         return self._display_name
 
     @property
-    def enabled(self) -> bool:
-        return self._enabled
-
-    @enabled.setter
-    def enabled(self, value: bool) -> None:
-        value = bool(value)
-        if value:
-            # Ask for the start arguments now; each enable asks anew. If this
-            # raises, the flag is left unchanged: the server stays disabled.
-            self.resolve_args()
-            self._enabled = True
-        else:
-            self._enabled = False
-            self.invalidate_args()
-
-    @property
     def args_provider(self) -> ArgsProvider | None:
         return self._args_provider
 
     @property
-    def status_message(self) -> str:
-        """A short user-facing status message, shown in small print inside the
-        GUI toggle button, under the ``display_name``.
+    def args_description(self) -> ArgsDescription | None:
+        """Formats the resolved start arguments for display (the widget's
+        Reconfigure row); None means the widget shows a generic text."""
+        return self._args_description
 
-        The default describes the toggle action the user sees: "Click to
-        enable" while disabled, "Click to disable" while enabled. Only the
-        in-process kind can know more (it may forward a live MCPServer's
-        status_message, see InProcessServerProvider). The GUI polls this
-        property on a short timer, so overrides must be cheap and only read
-        thread-safe state.
+    @property
+    def args_resolved(self) -> bool:
+        """Whether start arguments are currently resolved (peek-only, never asks)."""
+        return self._resolved_args is not _UNRESOLVED
+
+    @property
+    def resolved_args(self) -> Any:
+        """The resolved start arguments, or None when not resolved yet.
+
+        Peek-only: unlike :meth:`resolve_args` this never calls the
+        ``args_provider`` (the GUI thread polls it to refresh the
+        Reconfigure row); use :attr:`args_resolved` to tell an unresolved
+        state apart from arguments that genuinely resolved to None.
         """
-        return STATUS_MESSAGE_ENABLED if self._enabled else STATUS_MESSAGE_DISABLED
+        return None if self._resolved_args is _UNRESOLVED else self._resolved_args
 
     def resolve_args(self) -> Any:
         """Return the start arguments, calling ``args_provider`` once if they
-        were not resolved yet (or were invalidated by a disable).
+        were not resolved yet (or were invalidated).
 
-        Called automatically when the provider is enabled. ``create()`` also
-        calls this as a fallback for providers that were never enabled through
-        the setter (e.g. a CLI-built provider constructed with ``enabled=True``),
-        in which case the callable runs on the agent thread.
+        Called automatically by each provider's ``create()`` -- i.e. lazily,
+        the first time a session is created -- and safe to call from any
+        thread: a GUI dialog inside ``args_provider`` should marshal through
+        ``call_on_gui_thread``. If the callable raises, the cache stays
+        unresolved and the caller (the client) turns it into a failed
+        session (a "closed" frame); the next session asks anew.
         """
         if self._resolved_args is _UNRESOLVED:
             self._resolved_args = call_args_provider(self)
         return self._resolved_args
 
     def invalidate_args(self) -> None:
-        """Drop the cached start arguments; the next :meth:`resolve_args` (or
-        enable) asks the ``args_provider`` anew."""
+        """Drop the cached start arguments; the next :meth:`resolve_args`
+        (i.e. the next session) asks the ``args_provider`` anew.
+
+        This is what the widget's Reconfigure button does, next to closing
+        the server's live sessions (see RelayClient.close_server_sessions)
+        so the chat reconnects and re-asks immediately.
+        """
         self._resolved_args = _UNRESOLVED
 
 
@@ -183,14 +167,15 @@ class ServerProvider(Protocol):
     """Factory for per-session instances, advertised under ``name``.
 
     Optional attributes (checked with getattr, so plain provider objects
-    without them keep working): ``display_name: str``, ``enabled: bool``,
-    ``args_provider: ArgsProvider | None``, ``status_message: str`` (see
-    ProviderBase.status_message) and, on ProviderBase, the ``resolve_args()``
-    / ``invalidate_args()`` methods used to ask for the start arguments
-    when the provider is enabled.
+    without them keep working): ``display_name: str``,
+    ``args_provider: ArgsProvider | None``, ``args_description:
+    ArgsDescription | None`` and, on ProviderBase, the ``resolve_args()``
+    / ``invalidate_args()`` / ``args_resolved`` / ``resolved_args`` members
+    behind the lazily resolved start arguments.
     """
 
     @property
     def name(self) -> str: ...
 
-    def create(self, session_id: str, send: SendFrame, on_exit: OnExit) -> LocalServerInstance: ...
+    def create(self, session_id: str, send: SendFrame,
+               on_exit: OnExit) -> LocalServerInstance: ...

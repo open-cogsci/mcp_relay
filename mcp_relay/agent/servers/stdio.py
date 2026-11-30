@@ -117,21 +117,23 @@ class StdioServerProvider(ProviderBase):
     """Expose a stdio command under a server name.
 
     ``argv`` is the base command. When ``args_provider`` is given it is called
-    when the provider is *enabled* (see ProviderBase) and the returned list of
-    strings (or a single string) is *appended* to ``argv`` -- e.g.
-    ``mcp-server-filesystem <root>`` where ``<root>`` comes from a
-    folder-selection dialog. The result is cached until the provider is
-    disabled, so every session of an enabled server starts with the same
-    arguments. Returning ``None``/``[]`` uses ``argv`` as is; raising (e.g.
-    the user cancelled the dialog) fails the enable, leaving the server
-    disabled.
+    lazily, when the first session is created (see ProviderBase), and the
+    returned list of strings (or a single string) is *appended* to ``argv`` --
+    e.g. ``mcp-server-filesystem <root>`` where ``<root>`` comes from a
+    folder-selection dialog. The result is cached until
+    :meth:`ProviderBase.invalidate_args` (the widget's Reconfigure button),
+    so every session starts with the same arguments until the user
+    reconfigures. Returning ``None``/``[]`` uses ``argv`` as is; raising
+    (e.g. the user cancelled the dialog) fails that one session, and the
+    next asks anew.
     """
 
-    def __init__(self, name: str, argv: list[str], *, display_name: str | None = None,
-                 enabled: bool = True, args_provider=None):
+    def __init__(self, name: str, argv: list[str], *,
+                 display_name: str | None = None, args_provider=None,
+                 args_description=None):
         if not SERVER_NAME_RE.match(name) or name in RESERVED_SERVER_NAMES:
             raise ValueError(f"Invalid or reserved server name: {name!r}")
-        super().__init__(name, display_name, enabled, args_provider)
+        super().__init__(name, display_name, args_provider, args_description)
         self._argv = list(argv)
 
     @property
@@ -144,8 +146,7 @@ class StdioServerProvider(ProviderBase):
         return LocalServer(self._name, argv, session_id, send, on_exit)
 
     def _resolve_args(self) -> list[str]:
-        # Resolved (and cached) when the provider was enabled; this is only a
-        # fallback for providers never enabled through the setter.
+        # Resolved lazily on first use and cached (see ProviderBase.resolve_args).
         extra = self.resolve_args()
         if extra is None:
             return []

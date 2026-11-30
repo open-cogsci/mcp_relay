@@ -31,57 +31,19 @@ from .credentials import (DEFAULT_STATE_FILE, PairingError, delete_state,
                           save_state)
 from .protocol import (FATAL_CLOSE_CODES, MAX_MESSAGE, RESERVED_SERVER_NAMES,
                        SERVER_NAME_RE, dumps, validate_server_list)
-from .servers import (MCPServer, ArgsProvider, InProcessServerProvider,
+from .servers import (MCPServer, ArgsProvider, ArgsDescription,
+                      InProcessServerProvider,
                       LocalServer, LocalServerInstance, OnExit, ProviderBase,
-                      STATUS_MESSAGE_DISABLED, STATUS_MESSAGE_ENABLED,
                       SendFrame, ServerProvider, StdioServerProvider,
                       UrlServerProvider, call_args_provider, check_providers,
-                      enabled_providers, parse_server_spec)
-
-__version__ = "0.1.0"
-
-__all__ = [
-    "DEFAULT_STATE_FILE",
-    "FATAL_CLOSE_CODES",
-    "Fatal",
-    "ArgsProvider",
-    "MCPServer",
-    "InProcessServerProvider",
-    "LocalServer",
-    "LocalServerInstance",
-    "MAX_MESSAGE",
-    "OnExit",
-    "PairingError",
-    "ProviderBase",
-    "RESERVED_SERVER_NAMES",
-    "RelayClient",
-    "RelayWidget",
-    "SERVER_NAME_RE",
-    "STATUS_MESSAGE_DISABLED",
-    "STATUS_MESSAGE_ENABLED",
-    "SendFrame",
-    "ServerProvider",
-    "StdioServerProvider",
-    "UrlServerProvider",
-    "check_providers",
-    "call_on_gui_thread",
-    "delete_state",
-    "dumps",
-    "enabled_providers",
-    "load_state",
-    "load_state_or_exit",
-    "parse_server_spec",
-    "redeem_pairing_code",
-    "save_state",
-    "validate_server_list",
-]
+                      parse_server_spec)
 
 
 def __getattr__(name: str):
     # Lazy so that `import mcp_relay.agent` does not require Qt (qtpy + a Qt
-    # binding); only touching RelayWidget / call_on_gui_thread imports
-    # mcp_relay.agent.widget.
-    if name in ("RelayWidget", "call_on_gui_thread"):
+    # binding); only touching RelayWidget / ChatBrowser / call_on_gui_thread
+    # imports mcp_relay.agent.widget.
+    if name in ("RelayWidget", "ChatBrowser", "call_on_gui_thread"):
         from . import widget
         return getattr(widget, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

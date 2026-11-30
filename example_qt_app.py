@@ -3,7 +3,7 @@
 
 Launches one relay agent that exposes three MCP servers, one of each kind:
 
-  hello   in-process dummy MCP server (a hello_world tool and a live status_message), runs inside this process
+  hello   in-process dummy MCP server (a hello_world tool), runs inside this process
   files   stdio subprocess: node_modules/.bin/mcp-server-filesystem <fs-root>
   remote  URL passthrough to a streamable-HTTP MCP server
 
@@ -11,30 +11,26 @@ For 'remote' the example self-hosts a demo MCP server over streamable HTTP on a
 local port (see start_demo_remote_server), so the example works out of the box.
 Use --remote-url to point at any other streamable-HTTP MCP endpoint instead.
 
-The example also demonstrates the flexible server configuration:
+The example also demonstrates the provider metadata:
 
-* every provider has a human-readable ``display_name`` shown on its toggle
-  button (the protocol name stays in the tooltip),
-* ``files`` takes its root directory from an ``args_provider``: when the
-  server is *enabled* (at startup, or when its toggle button is switched on),
-  a folder-selection dialog appears and the chosen path is appended to the
-  stdio command. Disabling and re-enabling the server asks for the folder
-  anew. While connected the enabled set is pushed to the relay in a
-  "servers" frame, otherwise it applies on the next connect,
-* the in-process 'hello' server defines a ``status_message`` property, so
-  while a chat session is live its toggle button shows a per-session tool
-  call count in small print instead of the default "Click to disable",
+* every provider has a human-readable ``display_name``; all of them are
+  advertised to the relay from the start -- the chat's own UI decides which
+  servers it talks to, so the widget offers no per-server toggles,
+* ``files`` takes its root directory from an ``args_provider``: the folder-
+  selection dialog pops up when the chat *first uses* the server (the
+  arguments are resolved lazily and cached), and the widget's Reconfigure
+  button forgets them so the next use asks anew.
 
 Usage:
 
   1. Run the relay somewhere reachable:  python server.py --host 0.0.0.0 --port 8080
   2. Get a pairing code (chat tool get_pairing_code on /mcp/relay).
   3. python example_qt_app.py --relay http://localhost:8080 --fs-root .
-     Enter the code in the widget and press Connect. Enabling the 'files'
-     toggle pops the folder dialog right away.
+     Log into the chat in the embedded browser (or enter the code in the
+     widget) and connect.
 
-LibreChat (or any MCP client) can then reach the enabled servers through the
-relay at /mcp/hello, /mcp/files and /mcp/remote.
+LibreChat (or any MCP client) can then reach the servers through the relay
+at /mcp/hello, /mcp/files and /mcp/remote.
 """
 
 import argparse
@@ -44,20 +40,14 @@ import threading
 from pathlib import Path
 
 from mcp_relay.agent import (MCPServer, InProcessServerProvider, RelayWidget,
-                             StdioServerProvider, UrlServerProvider)
+                             StdioServerProvider, UrlServerProvider,
+                             call_on_gui_thread)
 
 REPO_DIR = Path(__file__).resolve().parent
 
 
 class HelloServer(MCPServer):
-    """A dummy in-process MCP server with one tool and a live status message.
-
-    The status_message property mirrors what the agent's toggle button shows
-    in small print while a chat session is live: every tool call this session
-    serves is counted there, so you can watch the button update from the
-    chat. Between sessions there is no server instance to ask and the button
-    falls back to the default "Click to disable".
-    """
+    """A dummy in-process MCP server with one tool, to see the plumbing work."""
 
     def __init__(self):
         super().__init__("hello")
@@ -74,19 +64,9 @@ class HelloServer(MCPServer):
             return (f"Hello, {name}! This ran in pid {os.getpid()} on "
                     f"{socket.gethostname()} ({platform.system()}).")
 
-    @property
-    def status_message(self) -> str:
-        if not self._calls:
-            return "no tool calls served yet this session"
-        return f"{self._calls} tool call{'' if self._calls == 1 else 's'} served this session"
-
 
 def make_hello_server():
-    """Build the demo 'hello' server (fresh instance per session).
-
-    Used both for the in-process 'hello' server and (over HTTP) for the demo
-    'remote' server, so you can compare the two paths in LibreChat.
-    """
+    """Build the demo 'hello' server (fresh instance per session)."""
     return HelloServer()
 
 
@@ -109,13 +89,16 @@ def main() -> None:
     p.add_argument("--state-file", default=None,
                    help="credential file (default: ~/.config/mcp-relay-agent/credentials.json)")
     p.add_argument("--fs-root", default=os.getcwd(),
-                   help="default directory for the 'files' server; can be changed per "
-                        "session through the folder dialog")
+                   help="default directory for the 'files' server's folder dialog")
     p.add_argument("--remote-url", default=None,
                    help="streamable-HTTP MCP endpoint exposed as 'remote' "
                         "(default: self-hosted demo server on --demo-port)")
     p.add_argument("--demo-port", type=int, default=9876,
                    help="port for the self-hosted demo remote server")
+    p.add_argument("--chat-url", default="https://chat.sigmundai.eu",
+                   help="chat application embedded in the widget's browser")
+    p.add_argument("--browser-profile", default=None,
+                   help="directory for the browser profile (default: per-user shared)")
     args = p.parse_args()
 
     remote_url = args.remote_url
@@ -139,36 +122,38 @@ def main() -> None:
     def pick_fs_root() -> str:
         """Ask the user which folder the 'files' server may access.
 
-        Runs on the GUI thread: the args_provider below is invoked when the
-        server is enabled (at widget startup, or when its toggle is switched
-        on), and enabling happens on the GUI thread, so the dialog can be
-        shown directly. Raising here (cancel) leaves the server disabled.
+        Runs on the GUI thread: the args_provider below is invoked on the
+        agent's worker thread when a session is created, and
+        call_on_gui_thread marshals the dialog there. Raising here (cancel)
+        fails just that one session; the next one asks anew.
         """
         path = QFileDialog.getExistingDirectory(
             None, "Choose the folder the 'files' MCP server may access",
             args.fs_root)
         if not path:
-            raise RuntimeError("no folder selected; server not enabled")
+            raise RuntimeError("no folder selected; session cancelled")
         return path
 
     providers = {
         "hello": InProcessServerProvider("hello", make_hello_server,
                                          display_name="Hello (in-process)"),
         # The filesystem server needs a root path, supplied by the folder
-        # dialog above whenever the server is enabled. It starts out
-        # disabled; switching its toggle on asks for the folder (and every
-        # later re-enable asks anew).
+        # dialog above the first time the chat uses the server; the
+        # Reconfigure row forgets it so the next use asks anew.
         "files": StdioServerProvider(
-            "files", files_argv, display_name="Files (folder)", enabled=False,
-            args_provider=pick_fs_root),
+            "files", files_argv, display_name="Files (folder)",
+            args_provider=lambda: call_on_gui_thread(pick_fs_root),
+            args_description=lambda root: f"Access to {root}"),
         "remote": UrlServerProvider("remote", remote_url,
                                     display_name="Remote (HTTP passthrough)"),
     }
 
     # The relay URL comes from the command line; the widget never asks for it.
-    widget = RelayWidget(relay_url=args.relay, providers=providers, **kwargs)
+    widget = RelayWidget(relay_url=args.relay, providers=providers,
+                         chat_url=args.chat_url,
+                         browser_profile_dir=args.browser_profile, **kwargs)
     widget.setWindowTitle("MCP relay agent — three server kinds")
-    widget.resize(560, 500)
+    widget.resize(760, 900)
 
     # Watch the user-facing state machine (disconnected / needs_pairing /
     # connecting / connected / fatal) in the window title.

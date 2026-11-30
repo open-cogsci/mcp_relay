@@ -27,7 +27,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from .protocol import MAX_MESSAGE, dumps, validate_server_list
-from .servers import ServerProvider, check_providers, enabled_providers
+from .servers import ServerProvider, check_providers
 
 log = logging.getLogger("relay-agent")
 
@@ -45,40 +45,57 @@ class RelayClient:
         self.providers = check_providers(providers)
         self.on_state = on_state
         self.sessions: dict[str, object] = {}  # session id -> LocalServerInstance
+        # Which server a session belongs to, so reconfiguration can close
+        # just one server's sessions (see close_server_sessions).
+        self.session_servers: dict[str, str] = {}  # session id -> provider name
         self._background: set[asyncio.Task] = set()
         self._stop_event: asyncio.Event | None = None
         self._ws = None
-        self._servers_lock = asyncio.Lock()  # guards _advertised vs the ws send
-        self._advertised: list[str] | None = None  # last server list sent to the relay
 
     @property
     def server_names(self) -> list[str]:
-        """Names of the currently *enabled* providers, in registration order."""
-        return list(enabled_providers(self.providers))
+        """Names of the registered providers, in registration order."""
+        return list(self.providers.keys())
 
-    def enabled_server_names(self) -> list[str]:
-        """Alias for server_names (the advertised list is always the enabled subset)."""
-        return self.server_names
+    async def close_server_sessions(self, name: str) -> None:
+        """Close every live session of one server (e.g. the user pressed the
+        widget's Reconfigure button for it).
 
-    async def update_servers(self) -> bool:
-        """Advertise the current enabled-server set to the relay ("servers" frame).
-
-        Returns True if the frame was sent, False when not connected (in that
-        case the next hello carries the current set anyway). Safe to call from
-        any thread via asyncio.run_coroutine_threadsafe on the client's loop.
-        Relays that predate the "servers" frame ignore it.
+        Each instance is stopped in the background (shielded, like _stop_all)
+        and a "closed" frame is sent for its session, so the relay errors out
+        the chat's pending requests at once; the chat's next use of the
+        server opens a fresh session, which asks the (now invalidated) start
+        arguments anew. Safe to schedule from another thread via
+        asyncio.run_coroutine_threadsafe on the client's loop; a no-op when
+        there is no such server or no live sessions.
         """
-        names = self.server_names
+        sids = [sid for sid, server in self.session_servers.items()
+                if server == name]
+        if not sids:
+            return
         ws = self._ws
-        if ws is None:
-            return False
-        async with self._servers_lock:
-            if names == self._advertised:
-                return True  # nothing changed since the last advertisement
-            await ws.send(dumps({"type": "servers", "servers": names}))
-            self._advertised = names
-        log.info("advertised servers to relay: %s", ", ".join(names) or "(none)")
-        return True
+        for sid in sids:
+            instance = self.sessions.pop(sid, None)
+            self.session_servers.pop(sid, None)
+            if instance is None:
+                continue
+            if ws is not None:
+                with contextlib.suppress(Exception):
+                    await ws.send(dumps({"type": "closed", "session": sid,
+                                         "reason": "server is being reconfigured"}))
+            task = asyncio.create_task(self._stop_instance(instance))
+            self._background.add(task)
+            task.add_done_callback(self._background.discard)
+        log.info("closed %s live session(s) of server %r for reconfiguration",
+                 len(sids), name)
+
+    async def _stop_instance(self, instance) -> None:
+        """Stop one instance in the background; never raises (see _stop_all)."""
+        try:
+            await asyncio.wait_for(asyncio.shield(instance.stop()), 15)
+        except Exception:
+            log.exception("error while stopping session instance %s",
+                          getattr(instance, "sid", "?")[:8])
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -159,7 +176,6 @@ class RelayClient:
                 names = self.server_names
                 validate_server_list(names)  # fail fast on a bad registry, before hello
                 await ws.send(dumps({"type": "hello", "servers": names}))
-                self._advertised = names
                 welcome = json.loads(await asyncio.wait_for(ws.recv(), 10))
                 if welcome.get("type") != "welcome":
                     raise ConnectionError(f"unexpected reply from relay: {welcome}")
@@ -203,19 +219,17 @@ class RelayClient:
         if kind == "open":
             name = frame.get("server")
             provider = self.providers.get(name)
-            if provider is None or not getattr(provider, "enabled", True):
+            if provider is None:
                 await send({"type": "closed", "session": sid,
-                            "reason": f"server {name!r} is not enabled on this agent"})
+                            "reason": f"server {name!r} is not available on this agent"})
                 return
             try:
-                # create() normally just reuses the arguments resolved when the
-                # provider was enabled (ProviderBase.resolve_args); it may only
-                # call args_provider itself for providers that were never
-                # enabled through the setter (e.g. a CLI-built provider). That
-                # callable can block for a long time (e.g. a GUI folder dialog
-                # marshaled via call_on_gui_thread), so run create() in a
-                # worker thread: this asyncio loop keeps serving pings, other
-                # frames and update_servers() meanwhile.
+                # create() resolves the start arguments lazily, on first use
+                # (ProviderBase.resolve_args), and that callable may block for
+                # a long time (e.g. a GUI folder dialog marshaled via
+                # call_on_gui_thread), so run create() in a
+                # worker thread: this asyncio loop keeps serving pings and
+                # other frames meanwhile.
                 instance = await asyncio.to_thread(
                     provider.create, sid, send, lambda s: self.sessions.pop(s, None))
                 await instance.start()  # started before the next frame (the 'initialize') is handled
@@ -224,12 +238,14 @@ class RelayClient:
                 await send({"type": "closed", "session": sid, "reason": f"could not start server: {exc}"})
                 return
             self.sessions[sid] = instance
+            self.session_servers[sid] = name
         elif kind == "message":
             instance = self.sessions.get(sid)
             if instance is not None and isinstance(frame.get("data"), dict):
                 await instance.write(frame["data"])
         elif kind == "close":
             instance = self.sessions.pop(sid, None)
+            self.session_servers.pop(sid, None)
             if instance is not None:
                 task = asyncio.create_task(instance.stop())
                 self._background.add(task)
@@ -245,6 +261,7 @@ class RelayClient:
         per-instance timeout keeps one wedged instance from blocking the rest.
         """
         instances, self.sessions = list(self.sessions.values()), {}
+        self.session_servers.clear()
         if not instances:
             return
 

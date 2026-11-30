@@ -168,21 +168,22 @@ class UrlServerInstance:
 class UrlServerProvider(ProviderBase):
     """Expose a remote streamable-HTTP MCP server under a server name.
 
-    When ``args_provider`` is set it is called when the provider is *enabled*
-    (see ProviderBase; the result is cached until the provider is disabled
-    again): a returned list of strings is appended to the URL as path segments
+    When ``args_provider`` is set it is called lazily, when the first session
+    is created (see ProviderBase; the result is cached until
+    :meth:`ProviderBase.invalidate_args`, the widget's Reconfigure button):
+    a returned list of strings is appended to the URL as path segments
     (e.g. ``/mcp/<name>/team``) and a returned dict is merged into the request
     headers. Returning ``None`` uses the base URL and headers unchanged.
     """
 
     def __init__(self, name: str, url: str, headers: dict | None = None, *,
-                 display_name: str | None = None, enabled: bool = True,
-                 args_provider=None):
+                 display_name: str | None = None, args_provider=None,
+                 args_description=None):
         if not SERVER_NAME_RE.match(name) or name in RESERVED_SERVER_NAMES:
             raise ValueError(f"Invalid or reserved server name: {name!r}")
         if not url.startswith(("http://", "https://")):
             raise ValueError(f"url must be http(s)://, got {url!r}")
-        super().__init__(name, display_name, enabled, args_provider)
+        super().__init__(name, display_name, args_provider, args_description)
         self._url, self._headers = url, dict(headers or {})
 
     @property
@@ -192,8 +193,7 @@ class UrlServerProvider(ProviderBase):
 
     def create(self, session_id: str, send: SendFrame, on_exit: OnExit) -> UrlServerInstance:
         url, headers = self._url, dict(self._headers)
-        # Resolved (and cached) when the provider was enabled; this is only a
-        # fallback for providers never enabled through the setter.
+        # Resolved lazily on first use and cached (see ProviderBase.resolve_args).
         extra = self.resolve_args()
         if extra is not None:
             if isinstance(extra, dict):
