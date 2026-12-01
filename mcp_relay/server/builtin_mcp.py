@@ -33,13 +33,7 @@ SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 ERR_INVALID_PARAMS = -32602
 ERR_METHOD_NOT_FOUND = -32601
 
-INSTRUCTIONS = (
-    "This server manages the connection between the user's own computer and their account. "
-    "Use get_pairing_code ONLY when the user explicitly asks to pair or connect a computer, and show "
-    "the code and instructions to the user exactly as returned. Never put a pairing code anywhere "
-    "except your reply to the user. Use revoke_device ONLY when the user explicitly asks to remove a "
-    "specific computer."
-)
+INSTRUCTIONS = "This server manages the connection between the user's own computer and Sigmund 3."
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -48,8 +42,9 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Create a one-time pairing code (valid 10 minutes) that the user types into the desktop "
             "agent on their computer to connect it to their account. Only call this when the user "
-            "explicitly asks to pair/connect a computer. Show the returned code and instructions to "
-            "the user verbatim."
+            "explicitly asks to pair/connect a computer. In your reply, show the returned code "
+            "and explain that the user should disable the Get Pairing Code tool and start a new "
+            "conversation once the application is connected."
         ),
         "inputSchema": {"type": "object", "properties": {}},
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False,

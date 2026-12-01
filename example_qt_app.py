@@ -95,7 +95,7 @@ def main() -> None:
                         "(default: self-hosted demo server on --demo-port)")
     p.add_argument("--demo-port", type=int, default=9876,
                    help="port for the self-hosted demo remote server")
-    p.add_argument("--chat-url", default="https://chat.sigmundai.eu",
+    p.add_argument("--chat-url", default="http://localhost:3080",
                    help="chat application embedded in the widget's browser")
     p.add_argument("--browser-profile", default=None,
                    help="directory for the browser profile (default: per-user shared)")

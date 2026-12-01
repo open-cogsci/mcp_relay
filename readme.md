@@ -22,14 +22,7 @@ python server.py
 
 First, `desktop-relay` tool in your MPC client and ask for a pairing code.
 
-Next, on the desktop, start `example_qt_app.py` (or an application derived from it). This connects to the relay server and makes MCP servers available to the client. 
-
-Alternatively, pair the agent and run and MCP server through the command line.
-
-```bash
-python agent.py pair --relay http://localhost:8080 --code 1234-5678
-python agent.py run --server your-mcp-server="launch-mcp-command"
-```
+Next, on the desktop, start `example_qt_app.py` (or an application derived from it). This connects to the relay server and makes MCP servers available to the client.
 
 
 ## Client (LibreChat)

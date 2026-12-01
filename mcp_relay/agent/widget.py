@@ -53,8 +53,11 @@ browser.py). The chat then drives the state machine automatically:
 
     not logged in  -> controls hidden, only the chat is shown
     login          -> controls appear; Connect (paired) or NEEDS_PAIRING
-    NEEDS_PAIRING  -> the chat is scraped for a pairing code (XXXX-XXXX);
-                     a detected code is entered and redeemed automatically
+    NEEDS_PAIRING  -> the chat is asked (through its pairing bridge) to
+                     start a conversation that yields a code, scraped for
+                     the code (XXXX-XXXX), and a detected code is entered
+                     and redeemed automatically; manual entry is the
+                     fallback
     Reconfigure    -> a server configured with arguments forgets its cached
                      arguments and its live sessions are closed, so the
                      chat's next use asks for them anew
@@ -63,6 +66,7 @@ browser.py). The chat then drives the state machine automatically:
                      the browser and the controls stay roughly in lockstep
 """
 import asyncio
+import json
 import logging
 import queue
 import socket
@@ -115,6 +119,39 @@ STATUS_TEXTS = {
     "fatal": (f"Connection to {CHAT_LINK} was lost. This may be because "
               f"another agent connected or because of a network error."),
 }
+
+# The automatic pairing flow: when the widget needs a pairing code and the
+# user is logged into the embedded chat, the widget asks the chat -- through
+# the pairing bridge the LibreChat fork installs for embedded sessions (see
+# ChatBrowser.request_pairing_code) -- to start a conversation that yields
+# one: the chat selects its pairing MCP server and submits the request, and
+# the widget scrapes and redeems the code as usual. Manual entry stays the
+# fallback: an absent bridge (an older chat deployment), a transient refusal
+# or a code that never arrives reverts the status text to the manual
+# instructions, and the pairing box stays available throughout.
+AUTO_PAIR_MAX_ATTEMPTS = 3
+AUTO_PAIR_RETRY_DELAY_MS = 4000
+AUTO_PAIR_GIVEUP_MS = 45_000
+# Reasons worth a retry: right after login the bridge may simply not be
+# mounted yet (the SPA is still loading), the composer may be mid-run, or
+# the tools catalog still fetching.
+AUTO_PAIR_RETRYABLE_REASONS = ("no-bridge", "busy", "catalog", "initializing",
+                               "refused")
+AUTO_PAIR_STATUS_TEXT = f"Asking {CHAT_LINK} for a pairing code …"
+
+
+def _parse_bridge_result(text) -> dict | None:
+    """The chat's pairing-bridge answer as a dict, or None when it never
+    arrived or was not a JSON object (see ChatBrowser.request_pairing_code:
+    the bridge answers with a JSON *string*, because plain objects do not
+    survive the QWebEngine bridge)."""
+    if not isinstance(text, str):
+        return None
+    try:
+        result = json.loads(text)
+    except ValueError:
+        return None
+    return result if isinstance(result, dict) else None
 
 
 class _GuiDispatcher(QObject):
@@ -334,7 +371,9 @@ class RelayWidget(QWidget):
     Reconfigure row (see :meth:`_on_reconfigure_clicked`).
     ``browser_profile_dir`` selects the browser profile, where cookies persist
     so the login survives restarts; give every embedding application its own
-    directory, because Chromium locks it while running.
+    directory, because Chromium locks it while running. ``auto_pair`` (on by
+    default) disables the automatic pairing request for embedding
+    applications that want manual code entry only.
 
     Emits ``state_changed(str)`` with one of ``STATES`` whenever the
     user-facing state changes; read the current one via ``.state``.
@@ -346,7 +385,8 @@ class RelayWidget(QWidget):
 
     def __init__(self, parent=None, *, relay_url: str, providers: dict,
                  state_file=DEFAULT_STATE_FILE, device_name: str | None = None,
-                 auto_connect: bool = True, chat_url: str = DEFAULT_CHAT_URL,
+                 auto_connect: bool = True, auto_pair: bool = True,
+                 chat_url: str = DEFAULT_CHAT_URL,
                  browser_profile_dir=None):
         super().__init__(parent)
         if not relay_url:
@@ -359,6 +399,14 @@ class RelayWidget(QWidget):
         self._state_file = Path(state_file)
         self._device_name = device_name or socket.gethostname()
         self._auto_connect = bool(auto_connect)
+        self._auto_pair = bool(auto_pair)
+        # The automatic pairing flow (see the module docstring): one episode
+        # per stay in needs_pairing, at most AUTO_PAIR_MAX_ATTEMPTS requests.
+        self._auto_pair_phase = "idle"  # idle / asking / manual
+        self._auto_pair_attempts = 0
+        self._auto_pair_deadline = QTimer(self)
+        self._auto_pair_deadline.setSingleShot(True)
+        self._auto_pair_deadline.timeout.connect(self._on_auto_pair_giveup)
         self._chat_url = chat_url
         self._browser_profile_dir = browser_profile_dir
         self._thread: _AgentThread | None = None
@@ -391,7 +439,17 @@ class RelayWidget(QWidget):
         if state == self._state:
             self._refresh()
             return
+        leaving_pairing = (self._state == "needs_pairing"
+                           and state != "needs_pairing")
         self._state = state
+        # A pairing episode starts when the state enters needs_pairing and
+        # ends when it leaves: each episode gets a fresh automatic request
+        # (Connect after Cancel retries; a redeemed code never re-asks).
+        if leaving_pairing:
+            self._end_auto_pair()
+        if state == "needs_pairing":
+            self._auto_pair_phase = "idle"
+            self._auto_pair_attempts = 0
         self._refresh()
         self.state_changed.emit(state)
 
@@ -494,6 +552,9 @@ class RelayWidget(QWidget):
         return f"The following MCP servers are supported: {', '.join(names)}"
 
     def _status_text(self) -> str:
+        if (self._state == "needs_pairing"
+                and self._auto_pair_phase == "asking"):
+            return AUTO_PAIR_STATUS_TEXT
         text = STATUS_TEXTS[self._state]
         if self._state == "connected":
             text = f"{text}. {self._supported_servers_text()}"
@@ -541,9 +602,71 @@ class RelayWidget(QWidget):
             self._action_btn.setEnabled(True)
         else:
             self._action_btn.setVisible(False)
+        # The automatic pairing flow arms once per pairing episode (reset in
+        # _set_state) and only while the user is logged into the chat.
+        if (state == "needs_pairing" and self._auto_pair
+                and self._browser.logged_in
+                and self._auto_pair_phase == "idle"):
+            self._start_auto_pair()
 
     def _append_log(self, text: str) -> None:
         log.info(text)
+
+    # -- automatic pairing ---------------------------------------------------
+
+    def _end_auto_pair(self) -> None:
+        """End the pairing episode (the widget left needs_pairing): stop the
+        deadline; the next episode re-arms through _set_state."""
+        self._auto_pair_deadline.stop()
+        self._auto_pair_phase = "idle"
+        self._auto_pair_attempts = 0
+
+    def _start_auto_pair(self) -> None:
+        """Ask the chat, through its pairing bridge (see
+        ChatBrowser.request_pairing_code), to start a conversation that
+        yields a pairing code."""
+        self._auto_pair_phase = "asking"
+        self._auto_pair_attempts += 1
+        self._status_label.setText(self._status_text())
+        self._append_log("Asking the chat for a pairing code …")
+        self._browser.request_pairing_code(self._on_auto_pair_result)
+
+    def _on_auto_pair_result(self, text) -> None:
+        """The chat's pairing bridge answered (a JSON string, or None when it
+        was never reached -- see ChatBrowser.request_pairing_code)."""
+        result = _parse_bridge_result(text)
+        ok = isinstance(result, dict) and result.get("ok") is True
+        reason = (result.get("reason") if isinstance(result, dict) else None) \
+            or "no-bridge"
+        if ok:
+            # The conversation is under way. The deadline only ends the
+            # status text: the scrape keeps watching for the code either way,
+            # and a late code is still redeemed automatically.
+            self._auto_pair_deadline.start(AUTO_PAIR_GIVEUP_MS)
+            self._append_log("The chat is generating a pairing code …")
+            return
+        self._append_log(f"The chat could not start the pairing request ({reason}).")
+        if (reason in AUTO_PAIR_RETRYABLE_REASONS
+                and self._auto_pair_attempts < AUTO_PAIR_MAX_ATTEMPTS
+                and self._state == "needs_pairing"):
+            QTimer.singleShot(AUTO_PAIR_RETRY_DELAY_MS, self._auto_pair_retry)
+            return
+        self._auto_pair_phase = "manual"
+        self._status_label.setText(self._status_text())
+
+    def _auto_pair_retry(self) -> None:
+        """A scheduled retry, still inside the same pairing episode."""
+        if (self._state == "needs_pairing" and self._auto_pair_phase == "asking"
+                and self._auto_pair_attempts < AUTO_PAIR_MAX_ATTEMPTS):
+            self._start_auto_pair()
+
+    def _on_auto_pair_giveup(self) -> None:
+        """No code arrived in time: revert to the manual instructions (a code
+        that still arrives later is redeemed as usual)."""
+        if self._state == "needs_pairing" and self._auto_pair_phase == "asking":
+            self._auto_pair_phase = "manual"
+            self._append_log("No pairing code arrived; enter one manually.")
+            self._status_label.setText(self._status_text())
 
     # -- reconfiguring servers that take start arguments ------------------
 
@@ -694,6 +817,13 @@ class RelayWidget(QWidget):
             # stays usable and a fresh code is picked up automatically.
             self._append_log("Asking Sigmund for a fresh code should fix this.")
             self._auto_pairing = False
+            # The automatic flow can heal itself: ask the chat for a fresh
+            # code (a new code voids the stale one), within the episode's
+            # attempt budget.
+            if (self._auto_pair and self._state == "needs_pairing"
+                    and self._auto_pair_phase == "asking"
+                    and self._auto_pair_attempts < AUTO_PAIR_MAX_ATTEMPTS):
+                QTimer.singleShot(AUTO_PAIR_RETRY_DELAY_MS, self._auto_pair_retry)
         else:
             QMessageBox.warning(self, "Pairing failed", message)
 
@@ -719,6 +849,7 @@ class RelayWidget(QWidget):
         """A pairing code was detected in the chat: enter and redeem it."""
         if self._state != "needs_pairing" or self._thread is not None:
             return
+        self._auto_pair_deadline.stop()  # the code arrived; no giveup needed
         self._code_edit.setText(code)
         self._append_log(f"Pairing code detected in the chat: {code}")
         self._auto_pairing = True

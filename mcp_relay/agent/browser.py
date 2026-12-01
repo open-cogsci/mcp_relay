@@ -30,6 +30,12 @@ flow:
   are single-use and a new code voids the previous one, so the newest code
   (the last one in the page) wins.
 
+* pairing requests, via :meth:`request_pairing_code` -- the reverse
+  direction: rather than wait for the user to ask the chat for a code, the
+  widget can ask the chat itself, through the pairing bridge the LibreChat
+  fork installs for embedded sessions (see the ``?embed=relay`` marker
+  added to the initial URL below).
+
 The sync works in the other direction too, so the browser and the widget's
 controls stay roughly in lockstep: :meth:`ChatBrowser.logout` logs the chat
 out from the widget side (the user pressed Disconnect or Unpair). It first
@@ -72,7 +78,8 @@ import logging
 import re
 from pathlib import Path
 
-from qtpy.QtCore import QCoreApplication, QSize, Qt, QTimer, QUrl, Signal
+from qtpy.QtCore import (QCoreApplication, QSize, Qt, QTimer, QUrl, QUrlQuery,
+                         Signal)
 
 # Must happen before QtWebEngineWidgets is imported (see module docstring).
 if not QCoreApplication.testAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts):
@@ -117,6 +124,28 @@ LOGOUT_JS = """(async () => {{
   }} catch (err) {{ /* offline: still land on the login page */ }}
   window.location.replace(redirect || (base + '/login'));
 }})()"""
+
+# The query parameter marking the embedded widget's session, and its value:
+# the chat's pairing bridge (window.__sigmundRequestPairing, see the
+# LibreChat fork's EmbeddedPairing) is installed only when it sees this.
+EMBED_PARAM = "embed"
+EMBED_VALUE = "relay"
+
+# Ask the chat's pairing bridge to start a conversation that yields a pairing
+# code (it selects the pairing MCP server, then submits the request). The
+# answer is stringified on the JavaScript side: runJavaScript awaits the
+# returned promise, but only primitives survive the bridge back into Python
+# (plain objects arrive as empty dicts), so the JSON string is the contract.
+REQUEST_PAIRING_JS = """(() => {
+  const api = window.__sigmundRequestPairing;
+  if (typeof api !== 'function')
+    return JSON.stringify({ok: false, reason: 'no-bridge'});
+  return Promise.resolve()
+    .then(api)
+    .then((r) => JSON.stringify(r || {ok: false, reason: 'empty'}))
+    .catch((e) => JSON.stringify(
+      {ok: false, reason: 'error', message: String(e && e.message || e)}));
+})()"""
 
 # All XXXX-XXXX-shaped sequences the relay's pairing codes can have, with the
 # dash exactly where the server puts it. Case-insensitive: the chat may render
@@ -251,7 +280,16 @@ class ChatBrowser(QWidget):
         cookies.cookieAdded.connect(self._on_cookie_added)
         cookies.cookieRemoved.connect(self._on_cookie_removed)
         cookies.loadAllCookies()  # populate the hints from the persistent profile
-        self._view.load(QUrl(chat_url))
+        # Mark the session as embedded: the chat gates its pairing bridge on
+        # this parameter (latching it into sessionStorage on first load, so it
+        # survives the login redirects and SPA navigation). The base URL
+        # (self._base) stays clean, so the origin checks are unaffected.
+        entry = QUrl(chat_url)
+        query = QUrlQuery(entry)
+        if query.queryItemValue(EMBED_PARAM) != EMBED_VALUE:
+            query.addQueryItem(EMBED_PARAM, EMBED_VALUE)
+            entry.setQuery(query)
+        self._view.load(entry)
 
     # -- sizing -------------------------------------------------------------
 
@@ -370,6 +408,26 @@ class ChatBrowser(QWidget):
         # Like _end_logout_pending: no recompute, for the same reason (a stale
         # chat path must not resurrect a logged-out state).
         self._logging_out = False
+
+    def request_pairing_code(self, callback) -> None:
+        """Ask the embedded chat to start a conversation that yields a
+        pairing code.
+
+        The chat's pairing bridge (``window.__sigmundRequestPairing``, which
+        the LibreChat fork installs for embedded sessions -- see the
+        ``?embed=relay`` marker added to the initial URL) selects the pairing
+        MCP server for the current conversation and submits a request, like
+        the user would have. ``callback`` runs on the GUI thread with the
+        bridge's answer as a JSON *string* (plain objects do not survive the
+        QWebEngine bridge; see ``REQUEST_PAIRING_JS``): ``'{"ok": true}'``
+        when the conversation was started, ``'{"ok": false, "reason": …}'``
+        when it refused, or ``None`` when the page is gone or the script
+        never settled -- the caller keeps its own deadline.
+        """
+        if self._page is None:
+            callback(None)
+            return
+        self._page.runJavaScript(REQUEST_PAIRING_JS, callback)
 
     def shutdown(self) -> None:
         """Stop the timers and tear the browser down in the order Chromium
