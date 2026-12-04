@@ -15,12 +15,16 @@ Each provider may carry optional metadata (see ``mcp_relay.agent.servers``):
 ``args_provider`` (callable returning start arguments, e.g. a folder-
 selection dialog; it is called lazily, when the server is *first used*, and
 the result is cached until reconfigured) and ``args_description`` (formats
-the resolved arguments for the widget's Reconfigure row). Every provider is
-advertised to the relay from the start -- the chat's own UI decides which
-servers it talks to, so the widget offers no per-server toggles; servers
-configured with arguments get a Reconfigure row instead (see
-:meth:`_on_reconfigure_clicked`), which asks for them anew on the server's
-next use.
+the resolved arguments for the widget's Reconfigure row, whose text while
+unresolved comes from the provider's ``args_unresolved_description``). A
+session request from the chat never asks for the arguments itself -- the
+chat connects to every server on startup -- so an unconfigured server is
+refused until the user presses the row's Configure button.
+Every provider is advertised to the relay from the start -- the chat's own
+UI decides which servers it talks to, so the widget offers no per-server
+toggles; servers configured with arguments get a Reconfigure row instead
+(see :meth:`_on_reconfigure_clicked`), which asks for them anew on the
+server's next use.
 
 The agent runs on its own QThread with its own asyncio loop; all cross-thread
 communication goes through Qt signals, so the widget is safe to use from the
@@ -58,9 +62,13 @@ browser.py). The chat then drives the state machine automatically:
                      the code (XXXX-XXXX), and a detected code is entered
                      and redeemed automatically; manual entry is the
                      fallback
-    Reconfigure    -> a server configured with arguments forgets its cached
-                     arguments and its live sessions are closed, so the
-                     chat's next use asks for them anew
+    Configure      -> the user chooses a server's start arguments (e.g. a
+                     folder dialog); they are persisted. A session request
+                     from the chat never asks on its own: an unconfigured
+                     server is refused ("needs configuration") until then
+    Reconfigure    -> forgets the arguments (and their persisted copy), asks
+                     for new ones right away, and closes the server's live
+                     sessions so the chat's next use picks them up
     logout         -> Disconnect (credentials kept), controls hidden again
     Disconnect / Disconnect & Unpair -> the chat is logged out as well, so
                      the browser and the controls stay roughly in lockstep
@@ -74,12 +82,12 @@ import threading
 import qtawesome as qta
 from pathlib import Path
 
-from qtpy.QtCore import (QMetaObject, QObject, Qt, QThread, QTimer,
+from qtpy.QtCore import (QMetaObject, QObject, QSize, Qt, QThread, QTimer,
                          Signal, Slot)
 from qtpy.QtGui import QPalette
 from qtpy.QtWidgets import (QApplication, QHBoxLayout, QLabel,
                             QLineEdit, QMessageBox,
-                            QPushButton, QVBoxLayout, QWidget)
+                            QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 
 from .browser import ChatBrowser
 from .client import Fatal, RelayClient
@@ -91,7 +99,8 @@ ICONS = {
     'connect': 'mdi6.play',
     'disconnect': 'mdi6.stop',
     'unpair': 'mdi6.close',
-    'reconfigure': 'mdi6.cog'
+    'reconfigure': 'mdi6.cog',
+    'configure': 'mdi6.folder-cog'
 }
 
 # The remote chat application the relay connects to, as one marked-up link;
@@ -138,6 +147,11 @@ AUTO_PAIR_GIVEUP_MS = 45_000
 AUTO_PAIR_RETRYABLE_REASONS = ("no-bridge", "busy", "catalog", "initializing",
                                "refused")
 AUTO_PAIR_STATUS_TEXT = f"Asking {CHAT_LINK} for a pairing code …"
+
+# The generic configuration text the Reconfigure row falls back to while a
+# server's start arguments are unresolved, when the provider does not give
+# an ``args_unresolved_description`` of its own.
+DEFAULT_UNRESOLVED_TEXT = "Asks for its settings the first time it is used"
 
 
 def _parse_bridge_result(text) -> dict | None:
@@ -294,17 +308,98 @@ class _AgentThread(QThread):
                 pass  # the loop was closed as the thread exited: nothing to stop
 
 
+class _ElidedLabel(QLabel):
+    """A single-line label that middle-elides its text to the available width.
+
+    Middle elision keeps both ends of the text visible, which suits paths
+    (the folder name at the end, the home directory at the start). The
+    untruncated text is shown as a tooltip while it is elided. The label
+    keeps a small minimum size, so a long path never forces the row (and
+    with it the dock) to grow; instead the text yields.
+
+    The elision is recomputed on every resize and again on every paint: the
+    paint is what makes it exact, because by then the layout has settled on
+    the final width (a setText() from inside resizeEvent can itself trigger
+    another layout pass, so the width seen there is not always final).
+    """
+
+    _MIN_WIDTH = 120  # the widest the label insists on being
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._full_text = ""
+        self._elided = ""
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setToolTipDuration(10000)
+
+    def set_full_text(self, text: str) -> None:
+        """Set the text; it is elided to the current width on the fly."""
+        text = "" if text is None else str(text)
+        if text != self._full_text:
+            self._full_text = text
+            self._update_elide()
+
+    def full_text(self) -> str:
+        """The untruncated text (whatever was passed to ``set_full_text``)."""
+        return self._full_text
+
+    def is_elided(self) -> bool:
+        """Whether the shown text is a truncated form of the full text."""
+        return self._elided != self._full_text
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        # Keep a short, fixed minimum width: the rest of the text elides
+        # instead of widening the widget.
+        return QSize(min(hint.width(), self._MIN_WIDTH), hint.height())
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_elide()
+
+    def paintEvent(self, event) -> None:
+        # The geometry is final by now: recompute so the painted text always
+        # matches the actual width.
+        self._update_elide()
+        super().paintEvent(event)
+
+    def _available_width(self) -> int:
+        """The width to elide against: the real one once the widget has been
+        shown, otherwise a sensible stand-in (an unshown widget still has
+        Qt's default 640x480 geometry, which says nothing about the layout)."""
+        if not self.isVisible():
+            return self._MIN_WIDTH
+        return max(self.contentsRect().width(), self._MIN_WIDTH)
+
+    def _update_elide(self) -> None:
+        metrics = self.fontMetrics()
+        elided = metrics.elidedText(self._full_text, Qt.TextElideMode.ElideMiddle,
+                                    self._available_width())
+        self._elided = elided
+        # Only touch the text when it changes: setText() from inside a paint
+        # or resize would otherwise schedule redundant repaints/layout passes.
+        if QLabel.text(self) != elided:
+            QLabel.setText(self, elided)
+        self.setToolTip("" if not self.is_elided() else self._full_text)
+
+
 class _ReconfigureRow(QWidget):
     """One row for a server that takes start arguments: the server's display
-    name with its current configuration in small print, and a Reconfigure
-    button that forgets the cached arguments and closes the server's live
-    sessions, so its next use asks for them anew (see
-    RelayWidget._on_reconfigure_clicked).
+    name with its current configuration in small print, and a button that is
+    the user's way to choose those arguments -- "Configure" while they are
+    not resolved yet (asks for them right away), "Reconfigure" once they are
+    (forgets them and asks anew; see RelayWidget._on_reconfigure_clicked).
 
-    The configuration line is the provider's own ``args_description`` of its
-    resolved arguments (the widget never needs to know what the arguments
-    mean), or a generic "first use" hint while they are unresolved. Built
-    from stock widgets; the small print uses muted styling.
+    The button is always shown: while unresolved it is the only way to
+    configure the server, because a session request from the chat (which
+    lists every server's tools on startup) never asks the user itself.
+
+    The configuration line is the provider's own description of its state:
+    ``args_description`` of the resolved arguments once configured, or
+    ``args_unresolved_description`` while not -- falling back to
+    DEFAULT_UNRESOLVED_TEXT when the provider gives none. The text is
+    middle-elided when it does not fit, with the full text as tooltip.
+    Built from stock widgets; the small print uses muted styling.
     """
 
     reconfigure_clicked = Signal(str)  # the provider's protocol name
@@ -314,8 +409,7 @@ class _ReconfigureRow(QWidget):
         self.name = name  # the provider's protocol name (the row's key)
         self._config = ""  # the small-print configuration text
         self._name_label = QLabel(self)
-        self._config_label = QLabel(self)
-        self._config_label.setWordWrap(True)
+        self._config_label = _ElidedLabel(self)
         self._config_label.setForegroundRole(QPalette.ColorRole.PlaceholderText)
         font = self._config_label.font()
         pt = font.pointSizeF()
@@ -324,8 +418,8 @@ class _ReconfigureRow(QWidget):
         elif font.pixelSize() > 0:
             font.setPixelSize(max(9, int(font.pixelSize() * 0.85)))
         self._config_label.setFont(font)
-        self._btn = QPushButton("Reconfigure")
-        self._btn.setIcon(qta.icon(ICONS['reconfigure']))
+        self._btn = QPushButton()
+        self._btn.setIcon(qta.icon(ICONS['configure']))
         self._btn.clicked.connect(lambda: self.reconfigure_clicked.emit(self.name))
         sub = QVBoxLayout()
         sub.setContentsMargins(0, 0, 0, 0)
@@ -338,7 +432,13 @@ class _ReconfigureRow(QWidget):
         row.addWidget(self._btn)
 
     def refresh_from(self, provider) -> None:
-        """Update the row's texts from the provider's current state."""
+        """Update the row's texts and the button from the provider's state.
+
+        The small print describes the current configuration: the provider's
+        own description of its resolved arguments, or its unresolved text
+        (the generic hint when it gives none). The button reads "Configure"
+        while unresolved and "Reconfigure" once resolved.
+        """
         self._name_label.setText(getattr(provider, "display_name", None)
                                  or self.name)
         if getattr(provider, "args_resolved", False):
@@ -346,11 +446,18 @@ class _ReconfigureRow(QWidget):
             describe = getattr(provider, "args_description", None)
             config = describe(args) if callable(describe) else str(args)
         else:
-            config = "Asks for its settings the first time it is used"
+            config = (getattr(provider, "args_unresolved_description", None)
+                      or DEFAULT_UNRESOLVED_TEXT)
         if config != self._config:
             self._config = config
-            self._config_label.setText(config)
+            self._config_label.set_full_text(config)
             self._config_label.setVisible(bool(config))
+        resolved = bool(getattr(provider, "args_resolved", False))
+        label = "Reconfigure" if resolved else "Configure"
+        if self._btn.text() != label:
+            self._btn.setText(label)
+            self._btn.setIcon(qta.icon(ICONS['reconfigure' if resolved else 'configure']))
+        self._btn.setVisible(True)
 
 
 class RelayWidget(QWidget):
@@ -382,6 +489,10 @@ class RelayWidget(QWidget):
     state_changed = Signal(str)
     pair_done = Signal(bool, str)
     switch_to_sigmund_2 = Signal()
+    # Emitted from whichever thread resolved a provider's start arguments
+    # (typically the agent's worker thread, during a probe); the connection
+    # to the GUI-thread slot is queued automatically.
+    _args_changed = Signal(str)
 
     def __init__(self, parent=None, *, relay_url: str, providers: dict,
                  state_file=DEFAULT_STATE_FILE, device_name: str | None = None,
@@ -495,12 +606,12 @@ class RelayWidget(QWidget):
         self._status_label.setOpenExternalLinks(True)
         controls.addWidget(self._status_label)
 
-        # One reconfigure row per provider that takes start arguments:
-        # the server's display name, its current configuration in small
-        # print (the provider's own args_description of the resolved
-        # arguments, or a "first use" hint while unresolved), and a
-        # Reconfigure button. Providers without an args_provider have
-        # nothing to configure and get no row.
+        # One row per provider that takes start arguments: the server's
+        # display name, its current configuration in small print (the
+        # provider's own args_description of the resolved arguments, or its
+        # unresolved text), and a Configure / Reconfigure button -- the
+        # user's explicit request, the only thing that may ask for the
+        # arguments. Providers without an args_provider get no row.
         self._reconfigure_rows: dict[str, _ReconfigureRow] = {}
         for name, provider in self._providers.items():
             if getattr(provider, "args_provider", None) is None:
@@ -509,6 +620,13 @@ class RelayWidget(QWidget):
             row.reconfigure_clicked.connect(self._on_reconfigure_clicked)
             self._reconfigure_rows[name] = row
             controls.addWidget(row)
+        # A probe resolves a provider's arguments on the agent's worker
+        # thread (e.g. after a folder dialog): the provider reports it
+        # through on_args_changed, which is routed to the GUI thread as a
+        # queued signal so the row updates without waiting for a state change.
+        self._args_changed.connect(self._on_args_changed)
+        for name, row in self._reconfigure_rows.items():
+            self._providers[name].on_args_changed = self._args_changed.emit
 
         # Pairing input, wrapped in a container so it can be shown only
         # when the user actually needs to enter a pairing code.
@@ -609,6 +727,15 @@ class RelayWidget(QWidget):
                 and self._auto_pair_phase == "idle"):
             self._start_auto_pair()
 
+    def _on_args_changed(self, name: str) -> None:
+        """A provider's start arguments were resolved or invalidated (usually
+        on the agent's worker thread; delivered here as a queued signal):
+        refresh its row right away instead of waiting for the next state
+        change."""
+        row = self._reconfigure_rows.get(name)
+        if row is not None and name in self._providers:
+            row.refresh_from(self._providers[name])
+
     def _append_log(self, text: str) -> None:
         log.info(text)
 
@@ -671,19 +798,43 @@ class RelayWidget(QWidget):
     # -- reconfiguring servers that take start arguments ------------------
 
     def _on_reconfigure_clicked(self, name: str) -> None:
-        """The user pressed a server's Reconfigure button: forget its cached
-        start arguments and close its live sessions, so the chat's next use
-        of the server opens a fresh session, which asks for them anew (e.g.
-        the folder-selection dialog reappears).
+        """The user pressed the server's Configure / Reconfigure button: the
+        one place where the agent may ask for start arguments, because the
+        user asked for it.
+
+        While unresolved ("Configure"): ask right away -- e.g. the folder
+        dialog appears immediately, on the GUI thread, instead of being
+        deferred to the chat's next session request, which may never come.
+        The arguments are persisted, so this is a one-time step.
+
+        Once resolved ("Reconfigure"): forget the arguments (and their
+        persisted copy), ask for new ones right away, and close the server's
+        live sessions so the chat's next use opens a fresh session with the
+        new arguments. If the user cancels the dialog the server stays
+        unconfigured (Configure returns); the chat then simply cannot use it
+        until it is configured again.
 
         Closing the sessions also fails any pending requests with a
         "reconfigured" reason, so the chat recovers immediately instead of
         waiting for the next tool call to fail. Offline there is nothing to
-        close; the invalidated arguments are picked up on the next connect.
+        close; the new arguments are picked up on the next connect.
         """
         provider = self._providers[name]
-        provider.invalidate_args()
-        self._append_log(f"Reconfiguring {getattr(provider, 'display_name', name)}")
+        if getattr(provider, "args_resolved", False):
+            provider.invalidate_args()
+            self._close_server_sessions(name)
+        self._append_log(f"Configuring {getattr(provider, 'display_name', name)}")
+        try:
+            # We are on the GUI thread, so a dialog inside args_provider
+            # runs inline (call_on_gui_thread is a no-op here).
+            provider.resolve_args()
+        except Exception as exc:
+            # Cancelled, or the arguments were refused: stay unconfigured.
+            self._append_log(f"Configuration of {name!r} not completed: {exc}")
+        self._refresh()
+
+    def _close_server_sessions(self, name: str) -> None:
+        """Close a server's live sessions on the agent's loop (a no-op offline)."""
         thread = self._thread
         loop = getattr(thread, "_loop", None) if thread is not None else None
         if loop is not None:
@@ -692,7 +843,14 @@ class RelayWidget(QWidget):
                     thread._client.close_server_sessions(name), loop)
             except RuntimeError:
                 pass  # loop not running (yet/anymore): args apply on next connect
-        self._refresh()
+        thread = self._thread
+        loop = getattr(thread, "_loop", None) if thread is not None else None
+        if loop is not None:
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    thread._client.close_server_sessions(name), loop)
+            except RuntimeError:
+                pass  # loop not running (yet/anymore): args apply on next connect
 
     def call_on_gui_thread(self, fn):
         """Widget-bound alias of the module-level :func:`call_on_gui_thread`.

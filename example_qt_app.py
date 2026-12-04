@@ -16,10 +16,14 @@ The example also demonstrates the provider metadata:
 * every provider has a human-readable ``display_name``; all of them are
   advertised to the relay from the start -- the chat's own UI decides which
   servers it talks to, so the widget offers no per-server toggles,
-* ``files`` takes its root directory from an ``args_provider``: the folder-
-  selection dialog pops up when the chat *first uses* the server (the
-  arguments are resolved lazily and cached), and the widget's Reconfigure
-  button forgets them so the next use asks anew.
+* ``files`` takes its root directory from an ``args_provider``: pressing the
+  widget's Configure button pops up the folder dialog, and the choice is
+  cached and persisted through ``args_settings`` (a QSettings store), so it
+  survives restarting the application. A connection from the chat never asks
+  for the arguments itself (the chat lists every server's tools on startup):
+  until Configure has been pressed, the server is refused with a "needs
+  configuration" reason, and ``args_unresolved_description`` is what the
+  widget shows meanwhile. Reconfigure forgets the arguments and asks anew.
 
 Usage:
 
@@ -134,16 +138,24 @@ def main() -> None:
             raise RuntimeError("no folder selected; session cancelled")
         return path
 
+    # Where the 'files' server's chosen root is persisted, so the choice
+    # survives restarting this application. Any QSettings-like store works.
+    from qtpy.QtCore import QSettings
+    args_settings = QSettings("mcp-relay", "example-qt-app")
+
     providers = {
         "hello": InProcessServerProvider("hello", make_hello_server,
                                          display_name="Hello (in-process)"),
         # The filesystem server needs a root path, supplied by the folder
         # dialog above the first time the chat uses the server; the
-        # Reconfigure row forgets it so the next use asks anew.
+        # Reconfigure row forgets it (and its persisted copy) so the next
+        # use asks anew.
         "files": StdioServerProvider(
             "files", files_argv, display_name="Files (folder)",
             args_provider=lambda: call_on_gui_thread(pick_fs_root),
-            args_description=lambda root: f"Access to {root}"),
+            args_description=lambda root: f"Access to {root}",
+            args_unresolved_description="No folder specified yet",
+            args_settings=args_settings),
         "remote": UrlServerProvider("remote", remote_url,
                                     display_name="Remote (HTTP passthrough)"),
     }

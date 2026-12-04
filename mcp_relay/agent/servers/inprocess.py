@@ -100,22 +100,25 @@ class InProcessServerProvider(ProviderBase):
     ``server_factory`` is called once per session as ``factory(*args)``, where
     ``args`` is the (possibly empty) tuple returned by ``args_provider`` when
     the server is first used (see ProviderBase; the result is cached until
-    invalidated -- the widget's Reconfigure button) -- e.g.
-    ``make_server(root_dir)``. Zero-argument factories keep working when no
-    ``args_provider`` is set.
+    invalidated -- the widget's Reconfigure button -- and persisted in
+    ``args_settings`` when one is given) -- e.g. ``make_server(root_dir)``.
+    Zero-argument factories keep working when no ``args_provider`` is set.
     """
 
     def __init__(self, name: str, server_factory: Callable[..., Any], *,
                  display_name: str | None = None, args_provider=None,
-                 args_description=None):
+                 args_description=None, args_unresolved_description=None,
+                 args_settings=None):
         if not SERVER_NAME_RE.match(name) or name in RESERVED_SERVER_NAMES:
             raise ValueError(f"Invalid or reserved server name: {name!r}")
-        super().__init__(name, display_name, args_provider, args_description)
+        super().__init__(name, display_name, args_provider, args_description,
+                         args_unresolved_description, args_settings)
         self._factory = server_factory
 
     def create(self, session_id: str, send: SendFrame, on_exit: OnExit) -> InProcessServerInstance:
-        # Resolved lazily on first use and cached (see ProviderBase.resolve_args).
-        args = self.resolve_args()
+        # A relay "open" frame must never ask the user for arguments (see
+        # ProviderBase.resolve_args): unresolved ones raise NeedsConfiguration.
+        args = self.resolve_args(ask=False)
         if args is None:
             args = ()
         elif isinstance(args, (list, tuple)):

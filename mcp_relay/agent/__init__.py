@@ -35,8 +35,9 @@ from .servers import (MCPServer, ArgsProvider, ArgsDescription,
                       InProcessServerProvider,
                       LocalServer, LocalServerInstance, OnExit, ProviderBase,
                       SendFrame, ServerProvider, StdioServerProvider,
-                      UrlServerProvider, call_args_provider, check_providers,
-                      parse_server_spec)
+                      UrlServerProvider, NEEDS_CONFIGURATION_REASON,
+                      NeedsConfiguration, args_key, call_args_provider,
+                      check_providers, parse_server_spec)
 
 
 def __getattr__(name: str):

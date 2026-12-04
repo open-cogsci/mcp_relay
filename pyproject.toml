@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "sigmund_mcp_relay"
-version = "0.3.0"
+version = "0.4.0"
 description = "Lets local MCP servers connect to a cloud MCP client (e.g. LibreChat)"
 authors = ["Sebastiaan Mathôt <s.mathot@cogsci.nl>"]
 readme = "readme.md"

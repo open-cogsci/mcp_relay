@@ -27,7 +27,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from .protocol import MAX_MESSAGE, dumps, validate_server_list
-from .servers import ServerProvider, check_providers
+from .servers import NeedsConfiguration, ServerProvider, check_providers
 
 log = logging.getLogger("relay-agent")
 
@@ -224,15 +224,24 @@ class RelayClient:
                             "reason": f"server {name!r} is not available on this agent"})
                 return
             try:
-                # create() resolves the start arguments lazily, on first use
-                # (ProviderBase.resolve_args), and that callable may block for
-                # a long time (e.g. a GUI folder dialog marshaled via
-                # call_on_gui_thread), so run create() in a
-                # worker thread: this asyncio loop keeps serving pings and
-                # other frames meanwhile.
+                # create() never asks the user for start arguments: a plain
+                # "open" (the chat lists every server's tools on startup,
+                # selected or not) raises NeedsConfiguration for an
+                # unconfigured server instead of popping up a dialog -- see
+                # ProviderBase.resolve_args. It may still block briefly (a
+                # subprocess or a remote handshake), so it runs in a worker
+                # thread: this loop keeps serving pings and other frames.
                 instance = await asyncio.to_thread(
                     provider.create, sid, send, lambda s: self.sessions.pop(s, None))
                 await instance.start()  # started before the next frame (the 'initialize') is handled
+            except NeedsConfiguration as exc:
+                # Not an error: the server is fine, it only needs its settings
+                # chosen first (the widget's Configure button does that). Tell
+                # the chat with a stable reason it can recognize.
+                log.info("[%s] server %r needs configuration before it can be used",
+                         str(sid)[:8], name)
+                await send({"type": "closed", "session": sid, "reason": exc.reason})
+                return
             except Exception as exc:
                 log.warning("[%s] could not start server %r: %s", str(sid)[:8], name, exc)
                 await send({"type": "closed", "session": sid, "reason": f"could not start server: {exc}"})

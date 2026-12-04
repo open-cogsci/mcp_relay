@@ -123,17 +123,19 @@ class StdioServerProvider(ProviderBase):
     folder-selection dialog. The result is cached until
     :meth:`ProviderBase.invalidate_args` (the widget's Reconfigure button),
     so every session starts with the same arguments until the user
-    reconfigures. Returning ``None``/``[]`` uses ``argv`` as is; raising
-    (e.g. the user cancelled the dialog) fails that one session, and the
-    next asks anew.
+    reconfigures, and persisted in ``args_settings`` when one is given.
+    Returning ``None``/``[]`` uses ``argv`` as is; raising (e.g. the user
+    cancelled the dialog) fails that one session, and the next asks anew.
     """
 
     def __init__(self, name: str, argv: list[str], *,
                  display_name: str | None = None, args_provider=None,
-                 args_description=None):
+                 args_description=None, args_unresolved_description=None,
+                 args_settings=None):
         if not SERVER_NAME_RE.match(name) or name in RESERVED_SERVER_NAMES:
             raise ValueError(f"Invalid or reserved server name: {name!r}")
-        super().__init__(name, display_name, args_provider, args_description)
+        super().__init__(name, display_name, args_provider, args_description,
+                         args_unresolved_description, args_settings)
         self._argv = list(argv)
 
     @property
@@ -146,17 +148,25 @@ class StdioServerProvider(ProviderBase):
         return LocalServer(self._name, argv, session_id, send, on_exit)
 
     def _resolve_args(self) -> list[str]:
-        # Resolved lazily on first use and cached (see ProviderBase.resolve_args).
-        extra = self.resolve_args()
+        # A relay "open" frame must never ask the user for arguments (see
+        # ProviderBase.resolve_args): unresolved ones raise NeedsConfiguration.
+        # The answer was validated when it was accepted (_validate_args).
+        extra = self.resolve_args(ask=False)
         if extra is None:
             return []
-        if isinstance(extra, str):
-            return [extra]
-        if isinstance(extra, (list, tuple)) and all(isinstance(a, str) for a in extra):
-            return [str(a) for a in extra]
+        return [extra] if isinstance(extra, str) else [str(a) for a in extra]
+
+    def _validate_args(self, args) -> list[str]:
+        """Accept None, a string or a list/tuple of strings (what can go on a
+        command line); anything else is a TypeError, raised when the user
+        configures the server rather than at every later session."""
+        if args is None or isinstance(args, str):
+            return args
+        if isinstance(args, (list, tuple)) and all(isinstance(a, str) for a in args):
+            return [str(a) for a in args]
         raise TypeError(
             f"args_provider for server {self._name!r} must return None, a string or a "
-            f"list of strings, got {type(extra).__name__}")
+            f"list of strings, got {type(args).__name__}")
 
 
 def parse_server_spec(spec: str) -> tuple[str, list[str]]:

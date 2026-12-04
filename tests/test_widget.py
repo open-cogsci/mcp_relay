@@ -3,6 +3,7 @@
     QT_QPA_PLATFORM=offscreen pytest -q tests/test_widget.py
 """
 
+import json
 import os
 import time
 
@@ -42,6 +43,8 @@ class _FakeChatBrowser(QWidget):
         self.scanning = False
         self.logout_calls = 0  # logout() invocations that actually ran
         self.shutdown_called = False
+        self.pairing_requests = 0  # request_pairing_code() invocations
+        self._pairing_callbacks = []  # the widget's result handlers
 
     def set_scanning(self, scanning: bool) -> None:
         self.scanning = bool(scanning)
@@ -54,6 +57,19 @@ class _FakeChatBrowser(QWidget):
 
     def shutdown(self) -> None:
         self.shutdown_called = True
+
+    def request_pairing_code(self, callback) -> None:
+        """Record the widget's automatic pairing request; the test answers it
+        through answer_pairing_request (the real browser would call back with
+        the bridge's JSON answer)."""
+        self.pairing_requests += 1
+        self._pairing_callbacks.append(callback)
+
+    def answer_pairing_request(self, result) -> None:
+        """Deliver the bridge's answer (a dict, or None like a page that is
+        gone) to the oldest unanswered request."""
+        callback = self._pairing_callbacks.pop(0)
+        callback(json.dumps(result) if result is not None else None)
 
     def emit_login(self, logged_in: bool) -> None:
         self.logged_in = bool(logged_in)
@@ -70,6 +86,25 @@ def _fake_browser(monkeypatch):
     import mcp_relay.agent.widget as widget_mod
 
     monkeypatch.setattr(widget_mod, "ChatBrowser", _FakeChatBrowser)
+
+
+class _DictStore:
+    """A minimal QSettings-like store (value / setValue / remove / sync)."""
+
+    def __init__(self):
+        self.data = {}
+
+    def value(self, key, default=None):
+        return self.data.get(key, default)
+
+    def setValue(self, key, value):
+        self.data[key] = value
+
+    def remove(self, key):
+        self.data.pop(key, None)
+
+    def sync(self):
+        pass
 
 
 def _providers(files_args=None):
@@ -93,7 +128,7 @@ def _providers(files_args=None):
 
 def _browser_widget(qapp, tmp_path, monkeypatch, *, credentials=None,
                     auto_connect=True, logged_in_at_init=False,
-                    providers=None, files_calls=None):
+                    providers=None, files_calls=None, auto_pair=True):
     """A RelayWidget whose ChatBrowser is the fake above (no Chromium).
 
     With ``logged_in_at_init`` the fake browser starts logged in, like one
@@ -116,7 +151,8 @@ def _browser_widget(qapp, tmp_path, monkeypatch, *, credentials=None,
     if credentials:
         save_state(state_file, credentials)
     w = RelayWidget(relay_url="http://relay.test", providers=providers,
-                    state_file=state_file, auto_connect=auto_connect)
+                    state_file=state_file, auto_connect=auto_connect,
+                    auto_pair=auto_pair)
     w._files_args = calls  # for tests that check the args_provider ran
     return w
 
@@ -134,39 +170,245 @@ def _pump(qapp, seconds=3.0):
 def test_reconfigure_row_shows_name_description_and_button(qapp, tmp_path, monkeypatch):
     """A provider with an args_provider gets a row: display name, the
     args_description of the resolved arguments (or a first-use hint while
-    unresolved), and a Reconfigure button. Providers without an
-    args_provider get no row."""
+    unresolved), and a Reconfigure button -- which is only shown once the
+    arguments are configured. Providers without an args_provider get no row."""
     w = _browser_widget(qapp, tmp_path, monkeypatch)
     try:
         assert set(w._reconfigure_rows) == {"files"}  # 'hello' has no args
         row = w._reconfigure_rows["files"]
         assert row._name_label.text() == "Access Files and Folders"
-        # unresolved: the generic first-use hint
-        assert "first time it is used" in row._config_label.text()
-        # resolve the args (as a first session would) and refresh: the
-        # provider's own description of its configuration appears
+        # unresolved: the generic first-use hint (full_text: the label may
+        # elide), and a Configure button -- the only way to configure the
+        # server, since a session request from the chat never asks.
+        assert "first time it is used" in row._config_label.full_text()
+        assert row._btn.text() == "Configure"
+        assert not row._btn.isHidden()
+        # configured (e.g. through Configure): the provider's own
+        # description appears, and the button becomes Reconfigure
         w._providers["files"].resolve_args()
         w._refresh()
-        assert row._config_label.text() == "Access to /root"
+        assert row._config_label.full_text() == "Access to /root"
+        assert row._btn.text() == "Reconfigure"
+        assert not row._btn.isHidden()
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_reconfigure_row_uses_provider_unresolved_text(qapp, tmp_path, monkeypatch):
+    """While unresolved, the row shows the provider's own
+    args_unresolved_description when it has one, and the generic hint
+    otherwise (see test_reconfigure_row_shows_name_description_and_button);
+    the Configure button is offered either way."""
+    provider = StdioServerProvider(
+        "files", ["cmd"], display_name="Access Files and Folders",
+        args_provider=lambda: "/root",
+        args_description=lambda root: f"Access to {root}",
+        args_unresolved_description="No folder specified yet")
+    w = _browser_widget(qapp, tmp_path, monkeypatch,
+                        providers={"files": provider}, files_calls=[])
+    try:
+        row = w._reconfigure_rows["files"]
+        assert row._config_label.full_text() == "No folder specified yet"
+        assert row._btn.text() == "Configure" and not row._btn.isHidden()
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_configure_button_asks_right_away_and_persists(qapp, tmp_path, monkeypatch):
+    """Pressing Configure is the user's explicit request, so the folder dialog
+    (args_provider) runs immediately, on the GUI thread -- not deferred to the
+    chat's next session request. The row then shows the chosen configuration,
+    the button becomes Reconfigure, and the arguments are persisted."""
+    store_calls = []
+    provider = StdioServerProvider(
+        "files", ["cmd"], display_name="Access Files and Folders",
+        args_provider=lambda: store_calls.append("asked") or "/chosen",
+        args_description=lambda root: f"Access to {root}",
+        args_unresolved_description="No folder specified yet",
+        args_settings=_DictStore())
+    w = _browser_widget(qapp, tmp_path, monkeypatch,
+                        providers={"files": provider}, files_calls=[])
+    try:
+        row = w._reconfigure_rows["files"]
+        assert row._btn.text() == "Configure" and store_calls == []
+        row._btn.click()  # the dialog would pop up right here
+        assert store_calls == ["asked"]  # asked immediately, once
+        assert provider.args_resolved and provider.resolved_args == "/chosen"
+        assert provider.args_settings.value("mcp_args/files") == "/chosen"
+        assert row._config_label.full_text() == "Access to /chosen"
         assert row._btn.text() == "Reconfigure"
     finally:
         w.close()
         w.deleteLater()
 
 
-def test_reconfigure_forgets_args_for_the_next_use(qapp, tmp_path, monkeypatch):
-    """The Reconfigure button invalidates the cached start arguments, so the
-    server's next use asks them anew -- offline the invalidation alone
-    applies, on the next connect."""
+def test_configure_cancelled_stays_unconfigured(qapp, tmp_path, monkeypatch):
+    """Cancelling the dialog (args_provider raises) leaves the server
+    unconfigured and the widget usable: the row still offers Configure, the
+    arguments are not persisted, and sessions keep being refused."""
+    from mcp_relay.agent import NeedsConfiguration
+
+    def cancel():
+        raise RuntimeError("no folder selected")
+
+    store = _DictStore()
+    provider = StdioServerProvider("files", ["cmd"], args_provider=cancel,
+                                   args_unresolved_description="No folder specified yet",
+                                   args_settings=store)
+    w = _browser_widget(qapp, tmp_path, monkeypatch,
+                        providers={"files": provider}, files_calls=[])
+    try:
+        row = w._reconfigure_rows["files"]
+        row._btn.click()  # must not raise out of the click
+        assert not provider.args_resolved and store.data == {}
+        assert row._config_label.full_text() == "No folder specified yet"
+        assert row._btn.text() == "Configure"
+        with pytest.raises(NeedsConfiguration):
+            provider.create("s", None, lambda s: None)
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_reconfigure_button_asks_for_new_args_immediately(qapp, tmp_path, monkeypatch):
+    """Reconfigure on a configured server forgets the arguments (and their
+    persisted copy) and asks for new ones right away, instead of leaving the
+    server unconfigured until the chat's next session request."""
+    answers = iter(["/first", "/second"])
+    asked = []
+
+    def args():
+        asked.append(1)
+        return next(answers)
+
+    store = _DictStore()
+    provider = StdioServerProvider("files", ["cmd"], args_provider=args,
+                                   args_settings=store)
+    w = _browser_widget(qapp, tmp_path, monkeypatch,
+                        providers={"files": provider}, files_calls=[])
+    try:
+        provider.resolve_args()
+        assert store.data == {"mcp_args/files": "/first"} and len(asked) == 1
+        w._reconfigure_rows["files"]._btn.click()  # Reconfigure
+        assert len(asked) == 2  # asked again, immediately
+        assert provider.args_resolved and provider.resolved_args == "/second"
+        assert store.data == {"mcp_args/files": "/second"}  # old copy replaced
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_reconfigure_row_updates_live_when_args_resolve(qapp, tmp_path, monkeypatch):
+    """A probe resolves the arguments on the agent's worker thread; the
+    widget is told through the provider's on_args_changed hook, and the row
+    must update right away (no state change needed) -- also across threads,
+    through the queued signal. Reconfigure then blanks it again."""
+    import threading
+
+    w = _browser_widget(qapp, tmp_path, monkeypatch)
+    try:
+        row = w._reconfigure_rows["files"]
+        provider = w._providers["files"]
+        assert provider.on_args_changed is not None  # wired by the widget
+        t = threading.Thread(target=provider.resolve_args)  # like an agent probe
+        t.start()
+        t.join(5)
+        assert not t.is_alive() and provider.args_resolved
+        _pump(qapp, 0.2)  # deliver the queued signal
+        assert row._config_label.full_text() == "Access to /root"
+        assert not row._btn.isHidden()
+        # Reconfigure forgets the arguments and asks anew; the test's
+        # args_provider answers "/root" again, so the row ends up re-resolved.
+        row._btn.click()
+        assert provider.args_resolved and provider.resolved_args == "/root"
+        assert row._config_label.full_text() == "Access to /root"
+        assert row._btn.text() == "Reconfigure"
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_elided_label_truncates_in_the_middle_and_tips_the_full_text(qapp):
+    """The configuration label middle-elides text that does not fit (both
+    ends of a path stay visible), shows the full text as a tooltip while
+    elided, and never insists on a width wider than its minimum -- so a long
+    path cannot force the row (and the dock) to grow."""
+    from mcp_relay.agent.widget import _ElidedLabel
+
+    label = _ElidedLabel()
+    text = "/home/someone/Documents/projects/a-rather-long-project-name/data"
+    label.set_full_text(text)
+    assert label.full_text() == text
+    assert label.minimumSizeHint().width() <= _ElidedLabel._MIN_WIDTH
+    # Not laid out yet: elided to the minimum width, the full text is the tip.
+    shown = label.text()
+    assert shown != text and "…" in shown
+    assert shown.startswith("/home/") and shown.endswith("/data")
+    assert label.toolTip() == text
+    # Plenty of room: shown in full, no tooltip needed.
+    label.show()
+    label.resize(2000, label.sizeHint().height())
+    _pump(qapp, 0.1)
+    assert label.text() == text and label.toolTip() == ""
+    # Shrinking below the text elides again.
+    label.resize(200, label.sizeHint().height())
+    _pump(qapp, 0.1)
+    assert "…" in label.text() and label.toolTip() == text
+
+
+def test_reconfigure_forgets_persisted_args(qapp, tmp_path, monkeypatch):
+    """With an args store, Reconfigure also removes the persisted arguments,
+    so a restart does not resurrect the forgotten configuration."""
+    class DictStore:
+        def __init__(self):
+            self.data = {}
+
+        def value(self, key, default=None):
+            return self.data.get(key, default)
+
+        def setValue(self, key, value):
+            self.data[key] = value
+
+        def remove(self, key):
+            self.data.pop(key, None)
+
+        def sync(self):
+            pass
+
+    store = DictStore()
+    provider = StdioServerProvider(
+        "files", ["cmd"], args_provider=lambda: "/root",
+        args_settings=store, args_unresolved_description="No folder specified yet")
+    w = _browser_widget(qapp, tmp_path, monkeypatch,
+                        providers={"files": provider}, files_calls=[])
+    try:
+        provider.resolve_args()
+        assert store.data == {"mcp_args/files": "/root"}
+        # Reconfigure forgets the stored copy before asking anew (the
+        # args_provider here answers "/root" again, so it is re-stored). No
+        # args_description is given, so the row shows the raw arguments.
+        w._reconfigure_rows["files"]._btn.click()
+        assert store.data == {"mcp_args/files": "/root"}
+        assert w._reconfigure_rows["files"]._config_label.full_text() == "/root"
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_reconfigure_leaves_no_stale_args_behind(qapp, tmp_path, monkeypatch):
+    """After Reconfigure the previously configured arguments are really gone:
+    the provider asks for them anew (here answered "/root" again by the test's
+    args_provider) and no session can run on the old arguments."""
     w = _browser_widget(qapp, tmp_path, monkeypatch)
     try:
         provider = w._providers["files"]
         provider.resolve_args()
         assert provider.resolved_args == "/root"
         w._reconfigure_rows["files"]._btn.click()
-        assert provider.args_resolved is False  # forgotten
-        provider.create("s1", None, lambda s: None)  # the next use
-        assert w._files_args == ["/root", "/root"]  # asked anew
+        assert w._files_args == ["/root", "/root"]  # asked anew, once more
+        provider.create("s1", None, lambda s: None)  # runs on the new answer
     finally:
         w.close()
         w.deleteLater()
@@ -458,6 +700,108 @@ def test_failed_auto_redeem_stays_quiet_and_allows_retry(qapp, tmp_path, monkeyp
             qapp.processEvents()
             time.sleep(0.01)
         assert w.state in ("connecting", "fatal")
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+# -- the automatic pairing request ---------------------------------------
+
+
+def _fake_redeem(monkeypatch, redeemed):
+    """A successful pairing-code redemption that records its calls."""
+    import mcp_relay.agent.widget as widget_mod
+
+    def fake_redeem(relay, code, device_name):
+        redeemed.append((relay, code, device_name))
+        return {"device_id": "dev_1", "device_token": "tok", "user_id": "u1"}
+
+    monkeypatch.setattr(widget_mod, "redeem_pairing_code", fake_redeem)
+
+
+def test_needs_pairing_asks_the_chat_for_a_code(qapp, tmp_path, monkeypatch):
+    """Logged in and unpaired: the widget asks the chat (through its pairing
+    bridge) to start a conversation that yields a code, the status text says
+    so while it waits, and the code that appears is redeemed as usual."""
+    redeemed = []
+    _fake_redeem(monkeypatch, redeemed)
+    w = _browser_widget(qapp, tmp_path, monkeypatch)
+    try:
+        w._browser.emit_login(True)  # -> needs_pairing
+        assert w._browser.pairing_requests == 1  # asked right away
+        assert w._status_text().startswith("Asking ")
+        w._browser.answer_pairing_request({"ok": True})
+        # the code the conversation yields is scraped and redeemed as usual
+        w._browser.emit_code("K7QM-2XPD")
+        _pump(qapp)
+        assert redeemed == [("http://relay.test", "K7QM-2XPD", w._device_name)]
+        deadline = time.time() + 5
+        while w.state != "connecting" and time.time() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        assert w.state in ("connecting", "fatal")
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_auto_pair_retries_transient_reasons_then_falls_back(
+        qapp, tmp_path, monkeypatch):
+    """A transient refusal (the SPA still loading right after login: no
+    bridge yet, the tools catalog still fetching) is retried within the
+    episode's budget; once the budget is spent the status text reverts to
+    the manual instructions."""
+    import mcp_relay.agent.widget as widget_mod
+
+    monkeypatch.setattr(widget_mod, "AUTO_PAIR_RETRY_DELAY_MS", 10)
+    monkeypatch.setattr(widget_mod, "AUTO_PAIR_MAX_ATTEMPTS", 2)
+    w = _browser_widget(qapp, tmp_path, monkeypatch)
+    try:
+        w._browser.emit_login(True)
+        # transient: the tools catalog was still fetching right after login
+        w._browser.answer_pairing_request({"ok": False, "reason": "catalog"})
+        _pump(qapp, 1.0)  # the retry delay passes
+        assert w._browser.pairing_requests == 2  # one retry inside the budget
+        # a non-retryable answer ends the episode: manual instructions back
+        w._browser.answer_pairing_request({"ok": False, "reason": "no-server"})
+        assert "Enable the get-pairing-code tool" in w._status_text()
+        assert w._pair_container.isVisibleTo(w)  # manual entry stays available
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_auto_pair_gives_up_when_no_code_arrives(qapp, tmp_path, monkeypatch):
+    """The conversation started but no code arrived in time: the status text
+    reverts to the manual instructions while the scrape keeps watching -- a
+    late code is still redeemed automatically."""
+    redeemed = []
+    _fake_redeem(monkeypatch, redeemed)
+    monkeypatch.setattr("mcp_relay.agent.widget.AUTO_PAIR_GIVEUP_MS", 30)
+    w = _browser_widget(qapp, tmp_path, monkeypatch)
+    try:
+        w._browser.emit_login(True)
+        w._browser.answer_pairing_request({"ok": True})
+        _pump(qapp, 1.0)
+        assert "Enable the get-pairing-code tool" in w._status_text()
+        assert w._browser.scanning  # the scrape never stopped
+        w._browser.emit_code("K7QM-2XPD")  # the late code still redeems
+        _pump(qapp)
+        assert redeemed == [("http://relay.test", "K7QM-2XPD", w._device_name)]
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_auto_pair_can_be_disabled(qapp, tmp_path, monkeypatch):
+    """auto_pair=False keeps the manual flow: no request to the chat, the
+    plain needs_pairing instructions from the start."""
+    w = _browser_widget(qapp, tmp_path, monkeypatch, auto_pair=False)
+    try:
+        w._browser.emit_login(True)
+        assert w.state == "needs_pairing"
+        assert w._browser.pairing_requests == 0
+        assert "Enable the get-pairing-code tool" in w._status_text()
     finally:
         w.close()
         w.deleteLater()

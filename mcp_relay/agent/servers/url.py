@@ -170,7 +170,8 @@ class UrlServerProvider(ProviderBase):
 
     When ``args_provider`` is set it is called lazily, when the first session
     is created (see ProviderBase; the result is cached until
-    :meth:`ProviderBase.invalidate_args`, the widget's Reconfigure button):
+    :meth:`ProviderBase.invalidate_args`, the widget's Reconfigure button,
+    and persisted in ``args_settings`` when one is given):
     a returned list of strings is appended to the URL as path segments
     (e.g. ``/mcp/<name>/team``) and a returned dict is merged into the request
     headers. Returning ``None`` uses the base URL and headers unchanged.
@@ -178,12 +179,14 @@ class UrlServerProvider(ProviderBase):
 
     def __init__(self, name: str, url: str, headers: dict | None = None, *,
                  display_name: str | None = None, args_provider=None,
-                 args_description=None):
+                 args_description=None, args_unresolved_description=None,
+                 args_settings=None):
         if not SERVER_NAME_RE.match(name) or name in RESERVED_SERVER_NAMES:
             raise ValueError(f"Invalid or reserved server name: {name!r}")
         if not url.startswith(("http://", "https://")):
             raise ValueError(f"url must be http(s)://, got {url!r}")
-        super().__init__(name, display_name, args_provider, args_description)
+        super().__init__(name, display_name, args_provider, args_description,
+                         args_unresolved_description, args_settings)
         self._url, self._headers = url, dict(headers or {})
 
     @property
@@ -193,8 +196,9 @@ class UrlServerProvider(ProviderBase):
 
     def create(self, session_id: str, send: SendFrame, on_exit: OnExit) -> UrlServerInstance:
         url, headers = self._url, dict(self._headers)
-        # Resolved lazily on first use and cached (see ProviderBase.resolve_args).
-        extra = self.resolve_args()
+        # A relay "open" frame must never ask the user for arguments (see
+        # ProviderBase.resolve_args): unresolved ones raise NeedsConfiguration.
+        extra = self.resolve_args(ask=False)
         if extra is not None:
             if isinstance(extra, dict):
                 headers.update(extra)

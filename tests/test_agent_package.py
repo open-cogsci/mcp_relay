@@ -14,6 +14,7 @@ import threading
 import time
 import pytest
 from mcp_relay.agent import (Fatal, MCPServer, InProcessServerProvider,
+                             NEEDS_CONFIGURATION_REASON, NeedsConfiguration,
                              RelayClient, StdioServerProvider, UrlServerProvider,
                              check_providers, load_state, parse_server_spec,
                              save_state, validate_server_list)
@@ -78,8 +79,11 @@ def test_provider_metadata_defaults_and_overrides():
 
 
 def test_stdio_args_provider_appends_argv_at_create():
-    """create() resolves the start arguments lazily (first use) and caches
-    them for every later session."""
+    """create() never asks for the start arguments itself (a session request
+    may be the chat merely listing tools): an unresolved server is refused
+    with NeedsConfiguration and args_provider is not run. Once the user has
+    configured the server (resolve_args), every session reuses the cached
+    arguments without asking again."""
     calls = []
 
     def args():
@@ -88,28 +92,42 @@ def test_stdio_args_provider_appends_argv_at_create():
 
     p = StdioServerProvider("files", ["mcp-server-filesystem"], args_provider=args)
     assert p.argv == ["mcp-server-filesystem"]  # base argv is unchanged
+    with pytest.raises(NeedsConfiguration):
+        p.create("sess0", send=None, on_exit=lambda s: None)  # a bare probe
+    assert calls == []  # nobody asked the user
+    assert p.resolve_args() == ["/some/root"]  # the widget's Configure button
+    assert len(calls) == 1
     inst = p.create("sess", send=None, on_exit=lambda s: None)
     assert inst.argv == ["mcp-server-filesystem", "/some/root"]
-    assert len(calls) == 1
     # ... and caches: further sessions reuse the args without calling again
     inst2 = p.create("sess2", send=None, on_exit=lambda s: None)
     assert inst2.argv == ["mcp-server-filesystem", "/some/root"]
     assert len(calls) == 1
-    # a single string is wrapped; None means no extra args
+    # a single string is wrapped
     p2 = StdioServerProvider("s", ["cmd"], args_provider=lambda: "/root")
+    p2.resolve_args()
     assert p2.create("s1", None, lambda s: None).argv == ["cmd", "/root"]
+    # A None answer means "nothing configured" (e.g. the dialog was
+    # cancelled): it resolves nothing, so sessions keep being refused until
+    # the user configures the server for real. (A server that needs no
+    # arguments should simply have no args_provider.)
     p3 = StdioServerProvider("n", ["cmd"], args_provider=lambda: None)
-    assert p3.create("s2", None, lambda s: None).argv == ["cmd"]
-    # a bad return type raises (the client turns this into a 'closed' frame)
+    assert p3.resolve_args() is None and p3.args_resolved is False
+    with pytest.raises(NeedsConfiguration):
+        p3.create("s2", None, lambda s: None)
+    # a bad return type raises out of the explicit ask (the widget logs it)
     p4 = StdioServerProvider("bad", ["cmd"], args_provider=lambda: 42)
     with pytest.raises(TypeError):
-        p4.create("s3", None, lambda s: None)
+        p4.resolve_args()
+    assert p4.args_resolved is False
 
 
-def test_args_resolve_lazily_and_invalidate_args_asks_anew():
-    """The lazy-args contract: nothing is asked at construction; ``create()``
-    asks on first use and caches; ``invalidate_args()`` (the widget's
-    Reconfigure button) makes the next use ask anew."""
+def test_args_resolve_on_request_and_invalidate_args_asks_anew():
+    """The start-arguments contract: nothing is asked at construction, and a
+    session (``create()``) never asks either -- it is refused while
+    unresolved. Only ``resolve_args()`` (the widget's Configure button) asks;
+    the answer is cached for every later session, and ``invalidate_args()``
+    (Reconfigure) makes the next explicit ask anew."""
     calls = []
 
     def args():
@@ -117,21 +135,66 @@ def test_args_resolve_lazily_and_invalidate_args_asks_anew():
         return [f"/root-{len(calls)}"]
 
     p = StdioServerProvider("files", ["cmd"], args_provider=args)
+    assert calls == [] and p.args_resolved is False
+    with pytest.raises(NeedsConfiguration):
+        p.create("s1", None, lambda s: None)  # a session cannot ask
     assert calls == []
-    assert p.args_resolved is False
-    assert p.create("s1", None, lambda s: None).argv == ["cmd", "/root-1"]
+    assert p.resolve_args() == ["/root-1"]  # the user's explicit request
     assert p.create("s2", None, lambda s: None).argv == ["cmd", "/root-1"]
+    assert p.create("s3", None, lambda s: None).argv == ["cmd", "/root-1"]
     assert calls == [0]  # asked once, cached for every later session
     p.invalidate_args()  # what Reconfigure does
     assert p.args_resolved is False
-    assert p.create("s3", None, lambda s: None).argv == ["cmd", "/root-2"]
+    with pytest.raises(NeedsConfiguration):
+        p.create("s4", None, lambda s: None)  # unconfigured again: refused
+    assert p.resolve_args() == ["/root-2"]
     assert calls == [0, 1]  # asked anew after the invalidation
 
 
+def test_probe_never_asks_and_uses_a_stable_reason():
+    """The reason LibreChat connects on startup: it lists every server's
+    tools, selected or not. A probe of an unconfigured server must therefore
+    never run args_provider (no folder dialog pops up uninvited); it is
+    refused with NeedsConfiguration carrying a stable, recognizable reason."""
+    from mcp_relay.agent import NEEDS_CONFIGURATION_REASON as reason
+
+    def must_not_run():
+        raise AssertionError("a probe must never ask the user for arguments")
+
+    for make in (
+        lambda: StdioServerProvider("files", ["cmd"], args_provider=must_not_run),
+        lambda: InProcessServerProvider("fs", lambda root: None, args_provider=must_not_run),
+        lambda: UrlServerProvider("remote", "http://x/mcp", args_provider=must_not_run),
+    ):
+        p = make()
+        with pytest.raises(NeedsConfiguration) as info:
+            p.create("s", None, lambda s: None)
+        assert info.value.reason == reason
+        assert info.value.reason.startswith("needs configuration")
+        assert p.args_resolved is False
+
+
+def test_plain_servers_need_no_configuration():
+    """Regression: a provider WITHOUT an args_provider has nothing to
+    configure. It must never be refused -- every plain server (hello, a
+    remote passthrough, ...) kept working when the probe rule was added."""
+    class Boom:
+        def __init__(self, *a):
+            raise AssertionError("resolve_args must not consult a provider that has none")
+
+    p = StdioServerProvider("hello", ["true"])
+    assert p.args_resolved is False  # never "resolved", and that is fine
+    assert p.resolve_args(ask=False) is None
+    assert p.create("s", None, lambda s: None).argv == ["true"]
+    q = InProcessServerProvider("remote", lambda: None)
+    assert q.create("s", None, lambda s: None)._args == ()
+
+
 def test_failed_args_resolution_keeps_cache_unresolved():
-    """If args_provider raises (e.g. the user cancels the dialog) the failed
-    session is closed by the client; the cache stays unresolved, so the next
-    session asks again."""
+    """If args_provider raises while the user configures the server (e.g. the
+    folder dialog is cancelled) the server stays unconfigured: nothing is
+    cached or persisted, sessions keep being refused, and the next Configure
+    asks again."""
     calls = []
 
     def args():
@@ -142,8 +205,12 @@ def test_failed_args_resolution_keeps_cache_unresolved():
 
     p = StdioServerProvider("files", ["cmd"], args_provider=args)
     with pytest.raises(RuntimeError, match="cancelled"):
-        p.create("s1", None, lambda s: None)  # the client sends a 'closed' frame
+        p.resolve_args()  # the widget catches this and logs it
     assert p.args_resolved is False and p.resolved_args is None
+    with pytest.raises(NeedsConfiguration):
+        p.create("s1", None, lambda s: None)  # still refused, nothing asked
+    assert len(calls) == 1
+    assert p.resolve_args() == ["/ok"]  # the user tries again and succeeds
     assert p.create("s2", None, lambda s: None).argv == ["cmd", "/ok"]
     assert len(calls) == 2
 
@@ -161,6 +228,196 @@ def test_args_description_metadata():
     assert p.args_description(p.resolved_args) == "Access to /root"
 
 
+def test_args_unresolved_description_metadata():
+    """args_unresolved_description is optional provider metadata: None by
+    default (the widget then shows its generic hint), a string when given."""
+    p = StdioServerProvider("files", ["cmd"], args_provider=lambda: "/root")
+    assert p.args_unresolved_description is None
+    q = StdioServerProvider("files", ["cmd"], args_provider=lambda: "/root",
+                            args_unresolved_description="No folder specified yet")
+    assert q.args_unresolved_description == "No folder specified yet"
+
+
+class _DictStore:
+    """A minimal QSettings-like store (value / setValue / remove / sync)."""
+
+    def __init__(self):
+        self.data = {}
+        self.syncs = 0
+
+    def value(self, key, default=None):
+        return self.data.get(key, default)
+
+    def setValue(self, key, value):
+        self.data[key] = value
+
+    def remove(self, key):
+        self.data.pop(key, None)
+
+    def sync(self):
+        self.syncs += 1
+
+
+def test_args_are_persisted_in_args_settings():
+    """Resolved start arguments are saved to args_settings under
+    mcp_args/<name> (and synced right away), so a new provider for the same
+    store -- i.e. after an application restart -- starts out already
+    resolved and never asks again. invalidate_args (Reconfigure) removes
+    the stored copy as well, so the next start asks anew."""
+    calls = []
+
+    def args():
+        calls.append(1)
+        return "/home/me/project"
+
+    store = _DictStore()
+    p = StdioServerProvider("files", ["cmd"], args_provider=args,
+                           args_settings=store)
+    assert not p.args_resolved  # nothing stored yet: the first use asks
+    assert p.resolve_args() == "/home/me/project"
+    assert store.data == {"mcp_args/files": "/home/me/project"}
+    assert store.syncs >= 1
+
+    # A fresh provider over the same store (= the next application start)
+    # is seeded from it: resolved at construction, args_provider never called.
+    q = StdioServerProvider("files", ["cmd"], args_provider=args,
+                           args_settings=store)
+    assert q.args_resolved and q.resolved_args == "/home/me/project"
+    assert q.create("s", None, lambda s: None).argv == ["cmd", "/home/me/project"]
+    assert calls == [1]
+
+    # Reconfigure: the stored copy goes too, so a restart does not resurrect it.
+    q.invalidate_args()
+    assert not q.args_resolved and store.data == {}
+    r = StdioServerProvider("files", ["cmd"], args_provider=args,
+                           args_settings=store)
+    assert not r.args_resolved
+
+
+def test_args_none_is_not_persisted_and_failed_store_is_survived():
+    """A None from args_provider means 'nothing configured' (e.g. the user
+    cancelled the dialog): it is neither cached nor persisted, so the next
+    use asks again. A store that raises must never break the session the
+    arguments were resolved for: the in-memory cache still works."""
+    calls = []
+
+    def cancel():
+        calls.append(1)
+        return None
+
+    store = _DictStore()
+    p = StdioServerProvider("files", ["cmd"], args_provider=cancel,
+                           args_settings=store)
+    assert p.resolve_args() is None
+    assert p.resolve_args() is None
+    assert calls == [1, 1]  # asked again, every time
+    assert not p.args_resolved and store.data == {}
+
+    class BrokenStore(_DictStore):
+        def setValue(self, key, value):
+            raise OSError("disk full")
+
+        def remove(self, key):
+            raise OSError("disk full")
+
+        def value(self, key, default=None):
+            raise OSError("disk full")
+
+    q = StdioServerProvider("files", ["cmd"], args_provider=lambda: "/ok",
+                           args_settings=BrokenStore())  # reading fails: unresolved
+    assert not q.args_resolved
+    assert q.resolve_args() == "/ok"  # writing fails: still resolved in memory
+    assert q.args_resolved and q.resolved_args == "/ok"
+    q.invalidate_args()  # clearing fails: still invalidated in memory
+    assert not q.args_resolved
+
+
+def test_on_args_changed_reports_resolve_and_invalidate():
+    """on_args_changed(name) fires when the arguments become resolved and when
+    they are invalidated (the widget refreshes its row through it), but not
+    for a None answer; an exception in the callback is logged, not raised."""
+    events = []
+    p = StdioServerProvider("files", ["cmd"], args_provider=lambda: None)
+    p.on_args_changed = events.append
+    assert p.resolve_args() is None and events == []  # nothing changed
+    p2 = StdioServerProvider("files", ["cmd"], args_provider=lambda: "/root",
+                            args_settings=_DictStore())
+    p2.on_args_changed = events.append
+    p2.resolve_args()
+    p2.resolve_args()  # cached: no second notification
+    assert events == ["files"]
+    p2.invalidate_args()
+    p2.invalidate_args()  # already unresolved: not reported again
+    assert events == ["files", "files"]
+
+    def boom(name):
+        raise RuntimeError("widget is gone")
+
+    p2.on_args_changed = boom
+    p2.resolve_args()  # must not raise
+    assert p2.args_resolved
+
+
+def test_concurrent_first_use_asks_once():
+    """Two sessions probing an unresolved server at the same time produce one
+    args_provider call (one folder dialog), not two."""
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def slow_args():
+        calls.append(1)
+        entered.set()
+        release.wait(5)
+        return "/root"
+
+    p = StdioServerProvider("files", ["cmd"], args_provider=slow_args)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(p.resolve_args()))
+               for _ in range(2)]
+    threads[0].start()
+    entered.wait(5)
+    threads[1].start()
+    threads[1].join(0.2)  # blocked on the lock while the first call is pending
+    assert not results
+    release.set()
+    for t in threads:
+        t.join(5)
+    assert calls == [1] and results == ["/root", "/root"]
+
+
+def test_args_persist_in_real_qsettings(tmp_path):
+    """End to end with a real QSettings store on disk: what one provider saves,
+    a provider created afterwards reads back."""
+    pytest.importorskip("qtpy.QtCore")
+    from qtpy.QtCore import QSettings
+
+    ini = tmp_path / "app.ini"
+    calls = []
+
+    def args():
+        calls.append(1)
+        return "/home/me/data"
+
+    def store():
+        s = QSettings(str(ini), QSettings.Format.IniFormat)
+        s.sync()
+        return s
+
+    p = InProcessServerProvider("files", lambda root: None, args_provider=args,
+                               args_settings=store())
+    p.resolve_args()
+    q = InProcessServerProvider("files", lambda root: None, args_provider=args,
+                                args_settings=store())
+    assert q.args_resolved and q.resolved_args == "/home/me/data"
+    assert calls == [1]
+    q.invalidate_args()
+    r = InProcessServerProvider("files", lambda root: None, args_provider=args,
+                                args_settings=store())
+    assert not r.args_resolved
+
+
 def test_inprocess_args_provider_becomes_factory_args():
     seen = []
 
@@ -169,10 +426,14 @@ def test_inprocess_args_provider_becomes_factory_args():
         return MCPServer("t")
 
     p = InProcessServerProvider("fs", factory, args_provider=lambda: ["/root"])
+    with pytest.raises(NeedsConfiguration):  # a session never asks by itself
+        p.create("sess", send=None, on_exit=lambda s: None)
+    p.resolve_args()
     inst = p.create("sess", send=None, on_exit=lambda s: None)
     assert inst._args == ("/root",)
     # scalar and None are normalized too
     p2 = InProcessServerProvider("s", factory, args_provider=lambda: "/r")
+    p2.resolve_args()
     assert p2.create("x", None, lambda s: None)._args == ("/r",)
     p3 = InProcessServerProvider("n", factory)
     assert p3.create("y", None, lambda s: None)._args == ()
@@ -180,9 +441,13 @@ def test_inprocess_args_provider_becomes_factory_args():
 
 def test_url_args_provider_appends_path_or_headers():
     p = UrlServerProvider("r", "http://x/mcp", args_provider=lambda: ["team", "42"])
+    with pytest.raises(NeedsConfiguration):
+        p.create("s", None, lambda s: None)
+    p.resolve_args()
     inst = p.create("s", None, lambda s: None)
     assert inst.url == "http://x/mcp/team/42" and inst.headers == {}
     p2 = UrlServerProvider("r", "http://x/mcp/", args_provider=lambda: {"X-Token": "t"})
+    p2.resolve_args()
     inst2 = p2.create("s", None, lambda s: None)
     assert inst2.url == "http://x/mcp/" and inst2.headers == {"X-Token": "t"}
     p3 = UrlServerProvider("r", "http://x/mcp", headers={"A": "1"})
@@ -234,13 +499,16 @@ def test_client_ws_url_and_server_names():
     assert c.server_names == ["hello"]
 
 
-def test_client_open_frame_for_unknown_or_failing_server_sends_closed():
-    """An 'open' for a server the agent does not expose, or whose
-    args_provider raises, must produce a 'closed' frame for that session
-    only -- never an exception.
+def test_client_open_frame_for_unknown_or_unconfigured_server_sends_closed():
+    """An 'open' frame must always end in either a started session or a
+    'closed' frame for that session only -- never an exception, and never a
+    dialog. Three cases: a server the agent does not expose ('not
+    available'), an unconfigured server (the chat lists every server's tools
+    on startup: refused with the stable 'needs configuration' reason, and
+    args_provider is NOT run), and a configured server, which starts.
 
-    create() runs in a worker thread (asyncio.to_thread) so a blocking
-    args_provider (e.g. a GUI dialog) cannot stall the agent's event loop.
+    create() runs in a worker thread (asyncio.to_thread) so a slow create (a
+    subprocess, a remote handshake) cannot stall the agent's event loop.
     """
 
     async def main() -> None:
@@ -252,29 +520,40 @@ def test_client_open_frame_for_unknown_or_failing_server_sends_closed():
             async def send(self, raw: str) -> None:
                 sent.append(json.loads(raw))
 
-        def boom():
-            raise RuntimeError("user cancelled the dialog")
+        asked = []
 
-        def slow():
-            create_threads.add(threading.get_ident())
-            time.sleep(0.05)  # would block the event loop if run inline
+        def must_not_run_on_probe():
+            asked.append(1)
             return ["/root"]
 
+        class SlowProvider(InProcessServerProvider):
+            """create() is what the client runs off the event-loop thread."""
+
+            def create(self, session_id, send, on_exit):
+                create_threads.add(threading.get_ident())
+                time.sleep(0.05)  # would block the event loop if run inline
+                return super().create(session_id, send, on_exit)
+
         providers = {
-            "boom": StdioServerProvider("boom", ["true"], args_provider=boom),
-            "slow": StdioServerProvider("slow", ["true"], args_provider=slow),
+            "unconfigured": StdioServerProvider("unconfigured", ["true"],
+                                                args_provider=must_not_run_on_probe),
+            "ready": SlowProvider("ready", lambda root: _make_hello_server(),
+                                  args_provider=lambda: ["/root"]),
         }
+        providers["ready"].resolve_args()  # configured earlier by the user
         c = RelayClient("http://x/", "tok", providers)
         ws = FakeWs()
-        await c._handle(ws, {"type": "open", "session": "s1", "server": "boom"})
+        await c._handle(ws, {"type": "open", "session": "s1", "server": "unconfigured"})
         await c._handle(ws, {"type": "open", "session": "s2", "server": "nope"})
-        await c._handle(ws, {"type": "open", "session": "s3", "server": "slow"})
+        await c._handle(ws, {"type": "open", "session": "s3", "server": "ready"})
         closed = {(f["session"], f["reason"]) for f in sent if f.get("type") == "closed"}
-        assert any(s == "s1" and "user cancelled" in r for s, r in closed)
+        # the unconfigured server: refused with the stable reason, nobody asked
+        assert any(s == "s1" and r == NEEDS_CONFIGURATION_REASON for s, r in closed)
+        assert asked == []  # a probe never runs args_provider (no dialog)
+        assert "s1" not in c.sessions
         assert any(s == "s2" and "not available" in r for s, r in closed)
-        # the slow args_provider really ran off the event-loop thread ...
+        # the configured server really started, and off the event-loop thread
         assert create_threads and loop_thread not in create_threads
-        # ... and its args were used: 'slow' started (no closed frame for s3)
         assert not any(s == "s3" for s, _ in closed)
         assert "s3" in c.sessions
         await c._stop_all()

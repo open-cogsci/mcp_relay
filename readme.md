@@ -24,6 +24,29 @@ First, `desktop-relay` tool in your MPC client and ask for a pairing code.
 
 Next, on the desktop, start `example_qt_app.py` (or an application derived from it). This connects to the relay server and makes MCP servers available to the client.
 
+#### Servers that need start arguments
+
+A provider can take start arguments that only the user can supply, such as the folder a filesystem server may access. Give it an `args_provider`, a callable that asks the user for them, and `args_description` to show the result in the widget:
+
+> **Who may ask.** An MCP client connects to *every* configured server on startup to list its tools, whether or not the user selected it. So a connection request never runs `args_provider` -- otherwise a folder dialog would pop up uninvited. An unconfigured server is refused with a stable "needs configuration" reason until the user presses the row's **Configure** button, which is the one thing that asks. Cancelling the dialog simply leaves the server unconfigured.
+
+```python
+"files": StdioServerProvider(
+    "files", files_argv,
+    args_provider=lambda: call_on_gui_thread(pick_folder),  # runs on the GUI thread
+    args_description=lambda root: f"Access to {root}",
+)
+```
+
+The arguments are cached for every later session, and can be made to survive application restarts with `args_settings`, a `QSettings`-like store in which they are saved under `mcp_args/<name>` as soon as they are resolved:
+
+```python
+args_settings=QSettings("MyOrg", "MyApp"),
+args_unresolved_description="No folder specified yet",   # shown until configured
+```
+
+The widget shows one row per such server: the description of the resolved arguments (middle-elided when long, full text as tooltip) while configured, or `args_unresolved_description` (a generic hint when not given) while not. Its button reads **Configure** until the arguments are set and **Reconfigure** afterwards; either way, pressing it asks for the arguments right away (the folder dialog appears immediately, because the user asked for it). Reconfigure first forgets the previous arguments -- including the persisted copy -- and closes the server's live sessions, so the chat's next use picks up the new ones.
+
 
 ## Client (LibreChat)
 
