@@ -502,7 +502,9 @@ def test_status_texts_cover_every_state_and_embed_the_chat_link():
     fatal = widget_mod.STATUS_TEXTS["fatal"]
     assert fatal.startswith("Connection to ")
     assert "was lost" in fatal
-    assert ("another agent connected or because of a network error" in fatal)
+    # The fatal state is the one with the "please reconnect" notice in the
+    # browser's slot, so the status text points the user at Connect.
+    assert "Press Connect to reconnect" in fatal
 
 
 def test_lost_connection_ends_in_fatal_state_with_connect_and_unpair(qapp, tmp_path, monkeypatch):
@@ -568,8 +570,10 @@ def test_browser_only_shown_while_logged_out(qapp, tmp_path, monkeypatch):
         assert not w._controls_container.isVisibleTo(w)  # only the chat
         assert w.state == "disconnected"
         assert not w._browser.scanning
-        # the chat takes all remaining vertical space (the dock-sliver fix)
-        assert w._layout.stretch(w._layout.indexOf(w._browser)) == 1
+        # the chat takes all remaining vertical space (the dock-sliver fix):
+        # the browser lives in a stack, and the stack takes the stretch
+        assert w._layout.stretch(w._layout.indexOf(w._browser_stack)) == 1
+        assert w._browser_stack.widget(0) is w._browser
         # login -> controls appear; unpaired -> needs_pairing + scraping
         w._browser.emit_login(True)
         assert w._controls_container.isVisibleTo(w)
@@ -892,3 +896,81 @@ def test_close_shuts_the_browser_down(qapp, tmp_path, monkeypatch):
     w = _browser_widget(qapp, tmp_path, monkeypatch)
     w.close()
     assert w._browser.shutdown_called
+
+
+# -- the "please reconnect" notice (a lost connection) ----------------------
+
+
+def test_fatal_state_shows_reconnect_page_not_the_chat(qapp, tmp_path, monkeypatch):
+    """A lost connection (state "fatal") must replace the chat in place with
+    the "please reconnect" notice -- the chat is still logged in and would
+    look alive, but its tools are gone. The browser is only hidden, not
+    torn down: Connect brings it back exactly where it was."""
+    w = _browser_widget(qapp, tmp_path, monkeypatch)
+    try:
+        w._browser.emit_login(True)  # logged in, unpaired -> needs_pairing
+        assert w._browser_stack.currentWidget() is w._browser
+        w._set_state("fatal")
+        assert w._browser_stack.currentWidget() is w._reconnect_page
+        assert w._browser.isHidden()  # only hidden: still loaded, not deleted
+        assert w._browser.isVisibleTo(w._browser_stack) is False
+        # The notice is the page that is actually visible.
+        assert not w._reconnect_page.isHidden()
+        # The browser was NOT torn down (it stays loaded for the reconnect).
+        assert not w._browser.shutdown_called
+        # Leaving the fatal state (here: Connect) brings the chat back.
+        w._on_connect_clicked()  # unpaired -> needs_pairing, no agent thread
+        assert w.state == "needs_pairing"
+        assert w._browser_stack.currentWidget() is w._browser
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_reconnect_page_only_in_fatal_state(qapp, tmp_path, monkeypatch):
+    """Every state except "fatal" shows the chat: also "disconnected" (the
+    user logged out or pressed Disconnect) and "needs_pairing" (the chat is
+    scraped for a pairing code, so it must stay visible)."""
+    from mcp_relay.agent.widget import STATES
+
+    w = _browser_widget(qapp, tmp_path, monkeypatch)
+    try:
+        for state in STATES:
+            w._set_state(state)
+            expected = (w._reconnect_page if state == "fatal"
+                        else w._browser)
+            assert w._browser_stack.currentWidget() is expected, state
+            # and the other page is the hidden one
+            other = (w._browser if state == "fatal" else w._reconnect_page)
+            assert other.isHidden(), state
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_reconnect_page_keeps_the_browser_geometry(qapp, tmp_path, monkeypatch):
+    """The anti-layout-jump regression: the notice must occupy exactly the
+    chat's slot. The browser's size hints belong to the stack, so neither its
+    size hints nor its geometry change when the chat is swapped for the
+    notice -- the widget (and the dock it lives in) keeps its size."""
+    w = _browser_widget(qapp, tmp_path, monkeypatch)
+    try:
+        w.show()
+        w.resize(600, 700)
+        _pump(qapp, 0.3)
+        stack = w._browser_stack
+        before = (stack.geometry(), stack.sizeHint(), stack.minimumSizeHint())
+        w._set_state("fatal")
+        _pump(qapp, 0.3)
+        after = (stack.geometry(), stack.sizeHint(), stack.minimumSizeHint())
+        assert after == before
+        # The chat fills the stack while it is the current page, and the
+        # notice fills it just the same.
+        assert stack.geometry().height() > 0
+        w._set_state("disconnected")
+        _pump(qapp, 0.3)
+        assert (stack.geometry(), stack.sizeHint(),
+                stack.minimumSizeHint()) == before
+    finally:
+        w.close()
+        w.deleteLater()

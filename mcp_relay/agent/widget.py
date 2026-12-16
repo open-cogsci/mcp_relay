@@ -50,6 +50,10 @@ The "fatal" state (the connection was lost, e.g. because another agent
 connected or because of a network error) mirrors the "disconnected" state --
 Connect retries, Unpair works while paired -- except that its status text
 explains what happened; the agent never reconnects automatically from it.
+While the widget is in the "fatal" state, the chat is replaced in place by
+a "please reconnect" notice (see RelayWidget._refresh): the browser stays
+loaded, merely hidden, so the chat is exactly where it was once the user
+reconnects.
 
 Next to the manual flow above, the widget embeds the chat application itself
 (LibreChat/SigmundAI) as a browser above its controls (``ChatBrowser``, see
@@ -72,6 +76,8 @@ browser.py). The chat then drives the state machine automatically:
     logout         -> Disconnect (credentials kept), controls hidden again
     Disconnect / Disconnect & Unpair -> the chat is logged out as well, so
                      the browser and the controls stay roughly in lockstep
+    connection lost -> the chat is replaced in place by a "please reconnect"
+                     notice; Connect brings the chat back where it was
 """
 import asyncio
 import json
@@ -85,9 +91,9 @@ from pathlib import Path
 from qtpy.QtCore import (QMetaObject, QObject, QSize, Qt, QThread, QTimer,
                          Signal, Slot)
 from qtpy.QtGui import QPalette
-from qtpy.QtWidgets import (QApplication, QHBoxLayout, QLabel,
-                            QLineEdit, QMessageBox,
-                            QPushButton, QSizePolicy, QVBoxLayout, QWidget)
+from qtpy.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
+                            QLineEdit, QMessageBox, QPushButton, QSizePolicy,
+                            QStackedWidget, QVBoxLayout, QWidget)
 
 from .browser import ChatBrowser
 from .client import Fatal, RelayClient
@@ -125,8 +131,8 @@ STATUS_TEXTS = {
                       f"and ask for a code"),
     "connecting": f"Connecting to {CHAT_LINK} …",
     "connected": f"Connected to {CHAT_LINK}",
-    "fatal": (f"Connection to {CHAT_LINK} was lost. This may be because "
-              f"another agent connected or because of a network error."),
+    "fatal": (f"Connection to {CHAT_LINK} was lost. Press Connect to "
+              f"reconnect."),
 }
 
 # The automatic pairing flow: when the widget needs a pairing code and the
@@ -581,15 +587,28 @@ class RelayWidget(QWidget):
         self._layout.addWidget(self._switch_version_button)
 
         # The embedded chat, created up front (its signals drive the state
-        # machine) and added to the layout above the controls. The stretch
-        # factor gives it every remaining pixel of vertical space -- also
-        # inside a dock (QDockWidget sizes itself from the content's size
-        # hints, so ChatBrowser states sane ones; see browser.py).
+        # machine). It lives in a stack together with a "please reconnect"
+        # notice, which replaces it in place while the connection is lost
+        # (see _refresh): the stack -- not the browser -- takes the stretch
+        # factor, so the slot keeps the chat's size hints whichever page is
+        # shown, and nothing jumps around when the connection is lost or
+        # restored. The hidden page is only hidden: the browser stays loaded
+        # (page, cookies, login), so the chat is exactly where it was once
+        # the user reconnects. Like the browser itself, the stack claims the
+        # leftover space in any layout (also inside a dock, which sizes
+        # itself from the content's size hints; see browser.py).
         self._browser = ChatBrowser(self, chat_url=self._chat_url,
                                     profile_dir=self._browser_profile_dir)
         self._browser.logged_in_changed.connect(self._on_browser_login_changed)
         self._browser.pairing_code_detected.connect(self._on_browser_pairing_code)
-        self._layout.addWidget(self._browser, 1)
+        self._browser_stack = QStackedWidget(self)
+        self._browser_stack.setFrameShape(QFrame.Shape.NoFrame)
+        self._browser_stack.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._browser_stack.addWidget(self._browser)  # index 0: the chat
+        self._reconnect_page = self._build_reconnect_page()
+        self._browser_stack.addWidget(self._reconnect_page)  # index 1: notice
+        self._layout.addWidget(self._browser_stack, 1)
 
         # The widget's own controls, grouped in one container so they can be
         # hidden as a whole while the user is not logged into the chat (then
@@ -658,6 +677,34 @@ class RelayWidget(QWidget):
 
         self._layout.addWidget(self._controls_container)
 
+    def _build_reconnect_page(self) -> QWidget:
+        """The page that stands in for the chat while the connection is lost:
+        a single, centered, muted line of text in the browser's slot.
+
+        Shown instead of the browser in the "fatal" state (see _refresh).
+        It has no size hints of its own, so it never affects the stack's
+        (the browser's) size hints -- the slot keeps its size whether the
+        chat or this notice is shown.
+        """
+        page = QWidget(self._browser_stack)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.addStretch()
+        label = QLabel(
+            f"The connection to {CHAT_LINK} was lost. "
+            f"Press Connect to reconnect.", page)
+        label.setTextFormat(Qt.RichText)
+        label.setWordWrap(True)
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label.setForegroundRole(QPalette.ColorRole.PlaceholderText)
+        font = label.font()
+        if font.pointSizeF() > 0:
+            font.setPointSizeF(font.pointSizeF() * 1.2)
+        label.setFont(font)
+        layout.addWidget(label)
+        layout.addStretch()
+        return page
+
     def _supported_servers_text(self) -> str:
         """The supported-servers sentence for the "connected" status text:
         the display names of all registered providers, in registration order.
@@ -683,6 +730,17 @@ class RelayWidget(QWidget):
         paired = bool(self._credentials)
         running = self._thread is not None
         self._status_label.setText(self._status_text())
+
+        # While the connection is lost, the chat is replaced in place by the
+        # "please reconnect" notice: the chat itself is still logged in and
+        # would look alive, but its tools are not connected anymore. The
+        # notice occupies the browser's slot (same size, see _build_ui) and
+        # the browser is only hidden, so Connect brings it back where it was.
+        # In every other state -- including "disconnected" (the user logged
+        # out or pressed Disconnect) and "needs_pairing" (the chat is
+        # scraped for a code) -- the chat stays visible.
+        self._browser_stack.setCurrentWidget(
+            self._reconnect_page if state == "fatal" else self._browser)
 
         # While the user is not logged into the chat, only the chat is shown:
         # the controls appear again together with the login.
