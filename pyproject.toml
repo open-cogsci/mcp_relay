@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "sigmund_mcp_relay"
-version = "0.4.1"
+version = "0.4.2"
 description = "Lets local MCP servers connect to a cloud MCP client (e.g. LibreChat)"
 authors = ["Sebastiaan Mathôt <s.mathot@cogsci.nl>"]
 readme = "readme.md"
@@ -9,7 +9,7 @@ license = "COPYING"
 repository = "https://github.com/open-cogsci/mcp_relay"
 
 [tool.poetry.dependencies]
-python = ">=3.13"
+python = ">=3.10"
 fastapi = ">=0.110"
 uvicorn = {version = ">=0.30", extras = ["standard"]}
 websockets = ">=14"
