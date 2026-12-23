@@ -590,9 +590,8 @@ def test_browser_only_shown_while_logged_out(qapp, tmp_path, monkeypatch):
         w.deleteLater()
 
 
-def test_browser_login_connects_and_logout_disconnects(qapp, tmp_path, monkeypatch):
-    """Login connects the paired agent right away; logout is a deliberate
-    disconnect (credentials kept, never a fatal state)."""
+def test_browser_login_connects_and_logout_unpairs(qapp, tmp_path, monkeypatch):
+    """Login connects the paired agent; browser logout deletes local pairing."""
     credentials = {"relay": "http://relay.test", "device_id": "dev1",
                    "device_token": "tok"}
     w = _browser_widget(qapp, tmp_path, monkeypatch, credentials=credentials)
@@ -600,10 +599,11 @@ def test_browser_login_connects_and_logout_disconnects(qapp, tmp_path, monkeypat
         assert w.state == "disconnected"  # the browser is not logged in yet
         w._browser.emit_login(True)
         assert w.state == "connecting" and w._thread is not None
-        # logout -> deliberate disconnect (credentials kept, no fatal state)
+        # Logout has local Disconnect & Unpair semantics.
         w._browser.emit_login(False)
         assert w.state == "disconnected"
-        assert w._credentials is not None  # unpairing was NOT triggered
+        assert w._credentials is None
+        assert not (tmp_path / "creds.json").exists()
         deadline = time.time() + 20
         while w._thread is not None and time.time() < deadline:
             qapp.processEvents()
@@ -845,30 +845,27 @@ def test_browser_states_sane_size_hints():
     assert hint.height() >= minimum.height() > 0
 
 
-def test_disconnect_logs_the_browser_out_and_back(qapp, tmp_path, monkeypatch):
-    """Disconnect and Disconnect & Unpair mirror into the browser: the chat
-    is logged out too (the widget's logout lands as a POST, which the widget
-    then sees through the normal detection path -- idempotent, no loop:
-    the browser no-ops when already logged out)."""
+def test_disconnect_keeps_pairing_and_chat_login(qapp, tmp_path, monkeypatch):
+    """Disconnect is not Unpair: pairing and chat login are preserved."""
     credentials = {"relay": "http://relay.test", "device_id": "dev1",
                    "device_token": "tok"}
     w = _browser_widget(qapp, tmp_path, monkeypatch, credentials=credentials)
     try:
         w._browser.emit_login(True)  # -> connecting/connected
         assert w._browser.logout_calls == 0
-        # The user presses Disconnect: the agent stops AND the chat logs out
+        # The user presses Disconnect: only the agent stops.
         w._on_connect_clicked()  # running -> Disconnect
         assert w.state == "disconnected"
-        assert w._browser.logout_calls == 1
-        # The controls stay visible until the logout lands (the real POST is
-        # asynchronous) and hide once the browser reports the logged-out state
-        assert w._controls_container.isVisibleTo(w)
-        w._browser.emit_login(False)  # the logout POST landed
-        assert not w._controls_container.isVisibleTo(w)
-        # The browser's own logout does NOT log out again: no loop
-        assert w._browser.logout_calls == 1
-        # And a plain (browser-side) logout keeps the credentials
+        assert w._browser.logout_calls == 0
+        assert w._browser.logged_in
         assert w._credentials is not None
+        assert (tmp_path / "creds.json").exists()
+        assert w._controls_container.isVisibleTo(w)
+        # A subsequent browser logout deletes the retained pairing.
+        w._browser.emit_login(False)
+        assert w._credentials is None
+        assert not (tmp_path / "creds.json").exists()
+        assert not w._controls_container.isVisibleTo(w)
     finally:
         w.close()
         w.deleteLater()
@@ -888,6 +885,105 @@ def test_unpair_also_logs_the_browser_out(qapp, tmp_path, monkeypatch):
     finally:
         w.close()
         w.deleteLater()
+
+
+def test_logout_unpairs_even_when_auto_connect_is_disabled(
+        qapp, tmp_path, monkeypatch):
+    """auto_connect controls connections, not logout credential cleanup."""
+    credentials = {"relay": "http://relay.test", "device_id": "dev1",
+                   "device_token": "tok"}
+    state_file = tmp_path / "creds.json"
+    w = _browser_widget(qapp, tmp_path, monkeypatch, credentials=credentials,
+                        auto_connect=False, auto_pair=False)
+    try:
+        w._browser.emit_login(True)
+        assert w._thread is None and state_file.exists()
+        w._browser.emit_login(False)
+        assert w._credentials is None and not state_file.exists()
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_pairing_result_from_previous_session_is_ignored(
+        qapp, tmp_path, monkeypatch):
+    """A late result cannot recreate credentials after logout/login."""
+    state_file = tmp_path / "creds.json"
+    w = _browser_widget(qapp, tmp_path, monkeypatch, auto_pair=False)
+    try:
+        w._browser.emit_login(True)
+        old_generation = w._session_generation
+        w._browser.emit_login(False)
+        w._browser.emit_login(True)
+        w._on_pair_done(old_generation, True, {
+            "device_id": "dev_old", "device_token": "tok_old"})
+        assert w._credentials is None and not state_file.exists()
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_current_pairing_result_is_saved_without_identity_lookup(
+        qapp, tmp_path, monkeypatch):
+    state_file = tmp_path / "creds.json"
+    w = _browser_widget(qapp, tmp_path, monkeypatch, auto_pair=False)
+    try:
+        w._browser.emit_login(True)
+        monkeypatch.setattr(w, "connect_agent", lambda: None)
+        w._on_pair_done(w._session_generation, True, {
+            "device_id": "dev_new", "device_token": "tok_new"})
+        saved = json.loads(state_file.read_text())
+        assert saved == {"relay": "http://relay.test", "device_id": "dev_new",
+                         "device_token": "tok_new"}
+        assert w._credentials == saved
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_auto_pair_result_from_previous_session_is_ignored(
+        qapp, tmp_path, monkeypatch):
+    w = _browser_widget(qapp, tmp_path, monkeypatch)
+    try:
+        w._browser.emit_login(True)
+        old_generation = w._session_generation
+        w._browser.emit_login(False)
+        w._browser.emit_login(True)
+        phase = w._auto_pair_phase
+        w._on_auto_pair_result(old_generation, json.dumps({
+            "ok": False, "reason": "no-server"}))
+        assert w._auto_pair_phase == phase
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_browser_cookie_loss_and_off_origin_navigation():
+    from types import SimpleNamespace
+    from mcp_relay.agent.browser import ChatBrowser
+
+    class Events:
+        def __init__(self):
+            self.values = []
+        def emit(self, value):
+            self.values.append(value)
+
+    browser = SimpleNamespace(
+        AUTH_COOKIE_NAMES=ChatBrowser.AUTH_COOKIE_NAMES,
+        LOGIN_PATH_PREFIXES=ChatBrowser.LOGIN_PATH_PREFIXES,
+        _chat_url_active=True, _chat_path="/c/new", _logged_in=True,
+        _auth_cookies=set(), _logout_pending=False, _logging_out=False,
+        logged_in_changed=Events())
+    ChatBrowser._recompute_login_state(browser)
+    assert browser._logged_in is False
+    assert browser.logged_in_changed.values == [False]
+    # Off-origin IdP pages leave state alone instead of using a stale path.
+    browser._logged_in = True
+    browser._chat_url_active = False
+    browser._auth_cookies = {b"refreshToken"}
+    ChatBrowser._recompute_login_state(browser)
+    assert browser._logged_in is True
+    assert browser.logged_in_changed.values == [False]
 
 
 def test_close_shuts_the_browser_down(qapp, tmp_path, monkeypatch):

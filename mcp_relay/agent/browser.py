@@ -262,6 +262,7 @@ class ChatBrowser(QWidget):
         self._auth_cookies: set[bytes] = set()  # auth cookie names seen
         self._logged_in = False
         self._chat_path: str | None = None  # last seen chat-origin path
+        self._chat_url_active = False  # current page is on the chat origin
         self._logout_pending = False  # a logout POST was seen; ignore "True" hints
         self._logging_out = False  # a widget-initiated logout() is running
         self._recheck = QTimer(self)
@@ -318,27 +319,35 @@ class ChatBrowser(QWidget):
         return authority(url) == authority(self._base)
 
     def _on_url_changed(self, url: QUrl) -> None:
-        if self._is_chat_origin(url):
+        self._chat_url_active = self._is_chat_origin(url)
+        if self._chat_url_active:
             self._chat_path = url.path()
-            self._recompute_login_state()
+        self._recompute_login_state()
 
     def _on_load_finished(self, ok: bool) -> None:
         url = self._page.url()
-        if self._is_chat_origin(url):
+        self._chat_url_active = self._is_chat_origin(url)
+        if self._chat_url_active:
             # The SPA re-routes client-side (e.g. / -> /login when the session
             # is gone), which urlChanged also reports; loadFinished is the
             # second, redundant chance to catch it.
             self._chat_path = url.path()
-            self._recompute_login_state()
+        self._recompute_login_state()
 
     def _recompute_login_state(self) -> None:
-        """Apply the URL rule (the arbiter) to the last seen chat path."""
-        if self._chat_path is None:
-            return  # no chat page seen yet: keep the conservative state
-        if not any(name in self._auth_cookies for name in self.AUTH_COOKIE_NAMES):
-            return  # no auth cookie at all: certainly not logged in
-        logged_in = not any(self._chat_path == p or self._chat_path.startswith(p)
-                            for p in self.LOGIN_PATH_PREFIXES)
+        """Apply URL and cookie rules without reevaluating a stale chat path.
+
+        Off-origin identity-provider pages leave the state untouched. On a
+        chat-origin page, absence of every auth cookie means logged out;
+        returning early here used to leave a stale True state behind.
+        """
+        if not self._chat_url_active or self._chat_path is None:
+            return  # no current chat page: keep the conservative state
+        has_auth_cookie = any(name in self._auth_cookies
+                              for name in self.AUTH_COOKIE_NAMES)
+        logged_in = has_auth_cookie and not any(
+            self._chat_path == p or self._chat_path.startswith(p)
+            for p in self.LOGIN_PATH_PREFIXES)
         if logged_in and (self._logout_pending or self._logging_out):
             return  # a logout was seen (or is being performed): ignore login
                     # hints until a fresh login re-adds an auth cookie
@@ -355,10 +364,11 @@ class ChatBrowser(QWidget):
         if not self._logout_pending:
             self._logout_pending = True
             QTimer.singleShot(self.LOGOUT_GRACE_MS, self._end_logout_pending)
-        if self._logged_in:
-            self._logged_in = False
-            log.info("chat login state -> False (logout POST)")
-            self.logged_in_changed.emit(False)
+        # Always emit: the widget may hold pairing credentials even when the
+        # browser's cached login state was already False.
+        self._logged_in = False
+        log.info("chat login state -> False (logout POST)")
+        self.logged_in_changed.emit(False)
 
     def _end_logout_pending(self) -> None:
         # Deliberately NO recompute here: after the end-session dance the

@@ -73,9 +73,9 @@ browser.py). The chat then drives the state machine automatically:
     Reconfigure    -> forgets the arguments (and their persisted copy), asks
                      for new ones right away, and closes the server's live
                      sessions so the chat's next use picks them up
-    logout         -> Disconnect (credentials kept), controls hidden again
-    Disconnect / Disconnect & Unpair -> the chat is logged out as well, so
-                     the browser and the controls stay roughly in lockstep
+    logout         -> Disconnect & Unpair locally, controls hidden again
+    Disconnect     -> agent stops; pairing and chat login are kept
+    Disconnect & Unpair -> pairing is deleted and the chat is logged out
     connection lost -> the chat is replaced in place by a "please reconnect"
                      notice; Connect brings the chat back where it was
 """
@@ -477,9 +477,9 @@ class RelayWidget(QWidget):
     chat, only the chat is visible; on login the controls appear and the
     agent connects (or moves to "needs_pairing"), pairing codes appearing in
     the chat are entered and redeemed automatically, and on logout the agent
-    disconnects (credentials kept). The sync runs both ways: Disconnect and
-    Disconnect & Unpair log the chat out as well, so the browser and the
-    controls stay roughly in lockstep. Every provider is advertised from
+    disconnects and local pairing is deleted. Disconnect keeps pairing and
+    the chat login; Disconnect & Unpair deletes pairing and logs out the chat.
+    Every provider is advertised from
     construction; providers configured with ``args_provider`` get a
     Reconfigure row (see :meth:`_on_reconfigure_clicked`).
     ``browser_profile_dir`` selects the browser profile, where cookies persist
@@ -493,7 +493,8 @@ class RelayWidget(QWidget):
     """
 
     state_changed = Signal(str)
-    pair_done = Signal(bool, str)
+    pair_done = Signal(bool, str)  # notification after GUI-thread acceptance
+    _pair_result = Signal(int, bool, object)  # generation, ok, data/error
     switch_to_sigmund_2 = Signal()
     # Emitted from whichever thread resolved a provider's start arguments
     # (typically the agent's worker thread, during a probe); the connection
@@ -532,8 +533,9 @@ class RelayWidget(QWidget):
         self._stop_requested = False
         self._pairing_in_flight = False  # a pairing redemption is running
         self._auto_pairing = False  # the current redemption was auto-detected
+        self._session_generation = 0  # invalidates callbacks from older sessions
         self._build_ui()
-        self.pair_done.connect(self._on_pair_done)
+        self._pair_result.connect(self._on_pair_done)
         self._credentials = load_state(self._state_file)
         self._refresh()
         # Connect right away when the browser restored a logged-in session
@@ -665,8 +667,7 @@ class RelayWidget(QWidget):
         self._connect_btn = QPushButton("Connect")
         self._connect_btn.clicked.connect(self._on_connect_clicked)
         self._cancel_btn = QPushButton("Cancel")
-        self._cancel_btn.clicked.connect(
-            lambda: self._set_state("disconnected"))
+        self._cancel_btn.clicked.connect(self.disconnect_agent)
         self._action_btn = QPushButton()
         self._action_btn.clicked.connect(self._on_action_clicked)
         btn_row.addWidget(self._connect_btn)
@@ -807,47 +808,46 @@ class RelayWidget(QWidget):
         self._auto_pair_attempts = 0
 
     def _start_auto_pair(self) -> None:
-        """Ask the chat, through its pairing bridge (see
-        ChatBrowser.request_pairing_code), to start a conversation that
-        yields a pairing code."""
+        """Ask the embedded chat for a code in the current session."""
         self._auto_pair_phase = "asking"
         self._auto_pair_attempts += 1
         self._status_label.setText(self._status_text())
         self._append_log("Asking the chat for a pairing code …")
-        self._browser.request_pairing_code(self._on_auto_pair_result)
+        generation = self._session_generation
+        self._browser.request_pairing_code(
+            lambda text: self._on_auto_pair_result(generation, text))
 
-    def _on_auto_pair_result(self, text) -> None:
-        """The chat's pairing bridge answered (a JSON string, or None when it
-        was never reached -- see ChatBrowser.request_pairing_code)."""
+    def _on_auto_pair_result(self, generation, text) -> None:
+        if (generation != self._session_generation
+                or self._state != "needs_pairing"):
+            return  # logout, cancellation, or a newer login superseded this
         result = _parse_bridge_result(text)
         ok = isinstance(result, dict) and result.get("ok") is True
         reason = (result.get("reason") if isinstance(result, dict) else None) \
             or "no-bridge"
         if ok:
-            # The conversation is under way. The deadline only ends the
-            # status text: the scrape keeps watching for the code either way,
-            # and a late code is still redeemed automatically.
             self._auto_pair_deadline.start(AUTO_PAIR_GIVEUP_MS)
             self._append_log("The chat is generating a pairing code …")
             return
         self._append_log(f"The chat could not start the pairing request ({reason}).")
         if (reason in AUTO_PAIR_RETRYABLE_REASONS
-                and self._auto_pair_attempts < AUTO_PAIR_MAX_ATTEMPTS
-                and self._state == "needs_pairing"):
-            QTimer.singleShot(AUTO_PAIR_RETRY_DELAY_MS, self._auto_pair_retry)
+                and self._auto_pair_attempts < AUTO_PAIR_MAX_ATTEMPTS):
+            QTimer.singleShot(AUTO_PAIR_RETRY_DELAY_MS,
+                              lambda g=generation: self._auto_pair_retry(g))
             return
         self._auto_pair_phase = "manual"
         self._status_label.setText(self._status_text())
 
-    def _auto_pair_retry(self) -> None:
-        """A scheduled retry, still inside the same pairing episode."""
-        if (self._state == "needs_pairing" and self._auto_pair_phase == "asking"
+    def _auto_pair_retry(self, generation=None) -> None:
+        if generation is None:
+            generation = self._session_generation
+        if (generation == self._session_generation
+                and self._state == "needs_pairing"
+                and self._auto_pair_phase == "asking"
                 and self._auto_pair_attempts < AUTO_PAIR_MAX_ATTEMPTS):
             self._start_auto_pair()
 
     def _on_auto_pair_giveup(self) -> None:
-        """No code arrived in time: revert to the manual instructions (a code
-        that still arrives later is redeemed as usual)."""
         if self._state == "needs_pairing" and self._auto_pair_phase == "asking":
             self._auto_pair_phase = "manual"
             self._append_log("No pairing code arrived; enter one manually.")
@@ -934,23 +934,18 @@ class RelayWidget(QWidget):
             self.connect_agent()
 
     def _on_action_clicked(self) -> None:
-        # "Disconnect & Unpair" while running, "Unpair" while disconnected
         self._unpair()
 
     def connect_agent(self) -> None:
-        """The user pressed Connect.
-
-        If paired, go online immediately (connecting -> connected).
-        If not paired yet, move to NEEDS_PAIRING and ask for a code.
-        """
+        """Connect with the stored pairing, or ask for a new one."""
         if self._thread is not None:
             return
         if not self._credentials:
             self._set_state("needs_pairing")
             self._code_edit.setFocus()
             return
-        relay = self._relay_url
-        client = RelayClient(relay, self._credentials["device_token"], self._providers)
+        client = RelayClient(
+            self._relay_url, self._credentials["device_token"], self._providers)
         thread = _AgentThread(client, self)
         thread.state_changed.connect(self._on_thread_state)
         thread.log_message.connect(self._append_log)
@@ -960,22 +955,32 @@ class RelayWidget(QWidget):
         self._set_state("connecting")
         thread.start()
 
-    def disconnect_agent(self) -> None:
-        """Disconnect but keep the stored credentials -> DISCONNECTED.
-
-        With the embedded chat this also mirrors the user's intent into the
-        browser: the chat is logged out as well (see ChatBrowser.logout), so
-        the two sides stay roughly in lockstep. The browser's own "logged
-        out" notification, once the logout lands, is idempotent -- the agent
-        is stopped already and the browser no-ops when not logged in.
-        """
+    def _invalidate_async_work(self) -> None:
+        """Stop the agent and invalidate callbacks from the previous session."""
+        self._session_generation += 1
         self._stop_requested = True
         self._stop_thread()
+        self._end_auto_pair()
+        self._pairing_in_flight = False
+        self._auto_pairing = False
+
+    def _clear_pairing(self) -> None:
+        """Local Disconnect & Unpair, without calling back into the browser."""
+        self._invalidate_async_work()
+        delete_state(self._state_file)
+        self._credentials = None
+        self._code_edit.clear()
         self._set_state("disconnected")
-        self._browser.logout()
+
+    def disconnect_agent(self, *, logout_browser: bool = False) -> None:
+        """Disconnect but keep pairing; the chat stays logged in by default."""
+        self._invalidate_async_work()
+        self._set_state("disconnected")
+        if logout_browser:
+            self._browser.logout()
 
     def _unpair(self, confirm: bool = True) -> None:
-        """Disconnect (if running) and remove the stored credentials."""
+        """Delete local pairing and log out the embedded chat."""
         if not self._credentials:
             return
         if confirm:
@@ -986,86 +991,104 @@ class RelayWidget(QWidget):
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if reply != QMessageBox.Yes:
                 return
-        self.disconnect_agent()
-        delete_state(self._state_file)
-        self._credentials = None
-        self._set_state("disconnected")
+        was_logged_in = self._browser.logged_in
+        self._clear_pairing()
+        if was_logged_in:
+            self._browser.logout()
 
     def _on_pair_clicked(self) -> None:
         if self._pairing_in_flight:
-            return  # a redemption is running already (e.g. an auto-detected code)
+            return
         code = self._code_edit.text().strip()
         if not code:
             QMessageBox.warning(self, "Pair", "Enter the pairing code.")
             return
-        relay = self._relay_url
+        generation = self._session_generation
         self._pairing_in_flight = True
         self._pair_btn.setEnabled(False)
-        self._append_log(f"Redeeming pairing code at {relay} …")
+        self._append_log(f"Redeeming pairing code at {self._relay_url} …")
 
         def work() -> None:
             try:
-                data = redeem_pairing_code(relay, code, self._device_name)
-                save_state(self._state_file,
-                           {"relay": relay, "device_id": data["device_id"],
-                            "device_token": data["device_token"]})
+                data = redeem_pairing_code(
+                    self._relay_url, code, self._device_name)
             except PairingError as exc:
-                self.pair_done.emit(False, str(exc))
+                self._pair_result.emit(generation, False, str(exc))
             else:
-                self.pair_done.emit(
-                    True, f"Paired as {data['device_id']} for user {data['user_id']!r}.")
+                # Workers never write files or connect. The GUI thread accepts
+                # the result only in the same login/logout generation.
+                self._pair_result.emit(generation, True, data)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _on_pair_done(self, ok: bool, message: str) -> None:
+    def _on_pair_done(self, generation, ok, result) -> None:
+        if generation != self._session_generation:
+            self._append_log("Ignoring a pairing result from an older session")
+            return
         self._pairing_in_flight = False
         self._pair_btn.setEnabled(True)
+        if not ok:
+            message = str(result)
+            self._append_log(message)
+            self.pair_done.emit(False, message)
+            if self._auto_pairing:
+                self._auto_pairing = False
+                if (self._auto_pair and self._state == "needs_pairing"
+                        and self._auto_pair_phase == "asking"
+                        and self._auto_pair_attempts < AUTO_PAIR_MAX_ATTEMPTS):
+                    QTimer.singleShot(
+                        AUTO_PAIR_RETRY_DELAY_MS,
+                        lambda g=generation: self._auto_pair_retry(g))
+            else:
+                QMessageBox.warning(self, "Pairing failed", message)
+            return
+        if not isinstance(result, dict):
+            self._append_log("Ignoring a malformed pairing response")
+            return
+        device_id = result.get("device_id")
+        token = result.get("device_token")
+        if (not isinstance(device_id, str) or not device_id
+                or not isinstance(token, str) or not token):
+            self._append_log("Pairing response is missing device credentials")
+            return
+        credentials = {"relay": self._relay_url, "device_id": device_id,
+                       "device_token": token}
+        try:
+            save_state(self._state_file, credentials)
+        except OSError as exc:
+            self._append_log(f"Could not save pairing credentials: {exc}")
+            QMessageBox.warning(self, "Pairing failed",
+                                f"Could not save pairing credentials: {exc}")
+            return
+        self._credentials = credentials
+        self._auto_pairing = False
+        self._code_edit.clear()
+        message = f"Paired as {device_id}."
         self._append_log(message)
-        if ok:
-            self._credentials = load_state(self._state_file)
-            self._code_edit.clear()
-            # pairing succeeded -> connect right away (per the state machine)
-            if self._state in ("needs_pairing", "disconnected"):
-                self.connect_agent()
-        elif self._auto_pairing:
-            # A code scraped from the chat can simply be stale (e.g. left over
-            # in an older chat message): no modal interruption -- the chat
-            # stays usable and a fresh code is picked up automatically.
-            self._append_log("Asking Sigmund for a fresh code should fix this.")
-            self._auto_pairing = False
-            # The automatic flow can heal itself: ask the chat for a fresh
-            # code (a new code voids the stale one), within the episode's
-            # attempt budget.
-            if (self._auto_pair and self._state == "needs_pairing"
-                    and self._auto_pair_phase == "asking"
-                    and self._auto_pair_attempts < AUTO_PAIR_MAX_ATTEMPTS):
-                QTimer.singleShot(AUTO_PAIR_RETRY_DELAY_MS, self._auto_pair_retry)
-        else:
-            QMessageBox.warning(self, "Pairing failed", message)
+        self.pair_done.emit(True, message)
+        if self._state in ("needs_pairing", "disconnected"):
+            self.connect_agent()
 
     # -- embedded chat browser ----------------------------------------------
 
     def _on_browser_login_changed(self, logged_in: bool) -> None:
-        """The chat's login state changed; the chat drives the agent.
-
-        Logged in: the controls appear and the agent connects -- or moves to
-        "needs_pairing" when not paired yet, which also starts scraping the
-        chat for a pairing code. Logged out: the agent disconnects (the
-        credentials are kept) and only the chat remains visible.
-        """
-        self._refresh()  # the controls' visibility follows the login state
-        if not self._auto_connect:
+        """Login connects if enabled; browser logout locally unpairs."""
+        if not logged_in:
+            # The browser initiated this event, so do not call browser.logout().
+            # Cleanup also applies with auto_connect disabled: that option
+            # controls connections, not stale credential retention.
+            self._clear_pairing()
+            self._refresh()
             return
-        if logged_in:
+        self._invalidate_async_work()  # ignore callbacks from the previous login
+        self._refresh()
+        if self._auto_connect:
             self.connect_agent()
-        else:
-            self.disconnect_agent()
 
     def _on_browser_pairing_code(self, code: str) -> None:
-        """A pairing code was detected in the chat: enter and redeem it."""
         if self._state != "needs_pairing" or self._thread is not None:
             return
-        self._auto_pair_deadline.stop()  # the code arrived; no giveup needed
+        self._auto_pair_deadline.stop()
         self._code_edit.setText(code)
         self._append_log(f"Pairing code detected in the chat: {code}")
         self._auto_pairing = True
