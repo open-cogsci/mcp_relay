@@ -5,14 +5,13 @@ agent.py and the Qt widget in widget.py are thin wrappers around it):
 
     LibreChat --HTTP--> relay <--WebSocket-- RelayClient --frames--> ServerProvider(s)
 
-Never reconnects on its own: whenever the connection is lost -- the relay
-closing it (e.g. close code 4001 because another agent connected, or 4401/
-4403 because the device was rejected/revoked) or a network error -- the run
-ends in the "fatal" state and raises Fatal, leaving the decision what to do
-to the embedding app (the widget shows its "fatal" state, which mirrors the
-disconnected state, and reconnects only when the user asks). The only clean
-exit is stop(), which returns with state "offline". State changes are
-reported through the optional ``on_state`` callback
+By default, the client never reconnects on its own: a lost connection ends
+in the "fatal" state and raises Fatal. The Qt widget opts into a short retry
+window for transient transport failures. Permanent relay decisions -- close
+code 4001 because another agent connected, or 4401/4403 because the device
+was rejected/revoked -- always end the run immediately, without a retry. The
+only clean exit is stop(), which returns with state "offline". State changes
+are reported through the optional ``on_state`` callback
 ("connecting" | "online" | "offline" | "fatal").
 """
 
@@ -22,6 +21,7 @@ import json
 import logging
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
@@ -36,14 +36,61 @@ class Fatal(Exception):
     """The connection run ended; the caller decides whether and how to retry."""
 
 
+@dataclass(frozen=True)
+class _ConnectionLoss:
+    """A user-presentable loss reason and whether retrying is safe."""
+
+    reason: str
+    retryable: bool
+
+
+def _close_loss(close_code: int | None,
+                close_reason: str | None) -> _ConnectionLoss:
+    """Classify a WebSocket closure without hiding its close code.
+
+    Only an absent/abnormal closure is considered a transient transport
+    failure. Relay decision codes (especially 4001, replaced by another
+    agent), normal closures, and unknown explicit codes are permanent.
+    """
+    if close_code is not None and close_reason:
+        reason = (f"The relay closed the connection ({close_code}: "
+                  f"{close_reason}).")
+    elif close_code not in (None, 1000, 1001, 1006):
+        reason = f"The relay closed the connection (code {close_code})."
+    else:
+        reason = "Connection to the relay was lost."
+    return _ConnectionLoss(reason, close_code in (None, 1006))
+
+
+def _http_loss(status_code: int) -> _ConnectionLoss:
+    """Classify an HTTP response received during the WebSocket handshake."""
+    if status_code in (401, 403):
+        return _ConnectionLoss(
+            "The relay rejected this device's credentials (revoked?). "
+            "Pair again.", False)
+    reason = f"The relay answered with HTTP {status_code}."
+    retryable = status_code in (408, 425, 429) or status_code >= 500
+    return _ConnectionLoss(reason, retryable)
+
+
 class RelayClient:
+    # Backoff used only when the embedding app enables reconnect_window.
+    # Instance attributes can be shortened by tests.
+    retry_initial_delay = 1.0
+    retry_max_delay = 5.0
+
     def __init__(self, relay_url: str, token: str,
                  providers: dict[str, ServerProvider],
-                 on_state: Callable[[str], None] | None = None):
+                 on_state: Callable[[str], None] | None = None,
+                 reconnect_window: float | None = None):
         self.ws_url = re.sub(r"^http", "ws", relay_url.rstrip("/"), count=1) + "/agent/connect"
         self.token = token
         self.providers = check_providers(providers)
         self.on_state = on_state
+        # None or zero preserves the original single-attempt behavior. The
+        # widget enables a short window for transient connectivity failures.
+        self.reconnect_window = reconnect_window
+        self._state: str | None = None
         self.sessions: dict[str, object] = {}  # session id -> LocalServerInstance
         # Which server a session belongs to, so reconfiguration can close
         # just one server's sessions (see close_server_sessions).
@@ -100,6 +147,9 @@ class RelayClient:
     # -- lifecycle ---------------------------------------------------------
 
     def _set_state(self, state: str) -> None:
+        if state == self._state:
+            return
+        self._state = state
         log.info("state -> %s", state)
         if self.on_state is not None:
             try:
@@ -118,51 +168,87 @@ class RelayClient:
                 await ws.close()
 
     async def run_forever(self) -> None:
-        """Serve the relay until the connection ends; never reconnects.
+        """Serve the relay until stopped or until a connection loss is final.
 
-        Any lost connection -- the relay closing it (e.g. close code 4001
-        because another agent connected, or 4401/4403 because the device was
-        rejected/revoked) or a network error -- ends the run: the state
-        becomes "fatal" and a Fatal carrying a short, user-presentable
-        reason is raised, leaving the decision to the embedding app (the
-        widget shows its fatal state, which mirrors the disconnected one,
-        and reconnects only when the user presses Connect). The only clean
-        exit is stop(), which returns with state "offline".
+        With the default ``reconnect_window=None``, every loss is final. If a
+        window is enabled, transient losses *after a successful connection*
+        are retried with interruptible exponential backoff until that window
+        expires. Each successful reconnection starts a fresh window for a
+        subsequent outage. Initial connection failures and permanent relay
+        decisions are never retried. A final loss raises Fatal; stop() returns
+        cleanly with state "offline".
         """
         self._stop_event = asyncio.Event()
+        self._state = None
         self._set_state("connecting")
-        try:
-            loss = await self._connect_once()
-        except asyncio.CancelledError:
-            raise  # loop teardown in progress, not a lost connection
-        except InvalidStatus as exc:
-            if exc.response.status_code in (401, 403):
-                loss = ("The relay rejected this device's credentials "
-                        "(revoked?). Pair again.")
-            else:
+        loop = asyncio.get_running_loop()
+        retry_deadline: float | None = None
+        retry_delay = self.retry_initial_delay
+
+        while True:
+            try:
+                loss = await self._connect_once()
+            except asyncio.CancelledError:
+                raise  # loop teardown in progress, not a lost connection
+            except InvalidStatus as exc:
+                loss = _http_loss(exc.response.status_code)
                 log.warning("relay answered HTTP %s", exc.response.status_code)
-                loss = f"The relay answered with HTTP {exc.response.status_code}."
-        except (OSError, ConnectionClosed, asyncio.TimeoutError) as exc:
-            log.warning("connection problem: %s", exc or type(exc).__name__)
-            loss = f"Connection to the relay was lost: {exc or type(exc).__name__}"
-        except Exception:
-            # Defensive: an unexpected error must not leave the caller
-            # hanging in state "connecting" forever; it is a lost connection
-            # too.
-            log.exception("unexpected error in connection attempt")
-            loss = "Connection to the relay was lost: see the log for details."
-        if self._stop_event.is_set():
-            # stop() won the race against the failing connection: clean exit
-            self._set_state("offline")
-            return
-        self._set_state("fatal")
-        raise Fatal(loss or "Connection to the relay was lost.")
+            except ConnectionClosed as exc:
+                close = exc.rcvd or exc.sent
+                loss = _close_loss(close.code if close else None,
+                                   close.reason if close else None)
+            except (OSError, asyncio.TimeoutError) as exc:
+                log.warning("connection problem: %s", exc or type(exc).__name__)
+                loss = _ConnectionLoss(
+                    f"Connection to the relay was lost: "
+                    f"{exc or type(exc).__name__}", True)
+            except Exception:
+                # Unexpected/local errors are not safe to retry blindly.
+                log.exception("unexpected error in connection attempt")
+                loss = _ConnectionLoss(
+                    "Connection to the relay was lost: see the log for "
+                    "details.", False)
 
-    async def _connect_once(self) -> str | None:
-        """One connection: dial, handshake, serve frames until it ends.
+            if loss is None or self._stop_event.is_set():
+                # stop() won the race against the failing connection.
+                self._set_state("offline")
+                return
 
-        Returns a short, user-presentable message saying why the connection
-        was lost, or None when it was ended deliberately by stop().
+            now = loop.time()
+            if (loss.retryable and self.reconnect_window
+                    and self._state == "online"):
+                # Only interruptions of an established connection are retried.
+                # A successful reconnection starts a fresh window; subsequent
+                # failures while "connecting" share the original deadline.
+                retry_deadline = now + self.reconnect_window
+                retry_delay = self.retry_initial_delay
+
+            remaining = (retry_deadline - now
+                         if loss.retryable and retry_deadline is not None
+                         else 0)
+            if remaining <= 0:
+                self._set_state("fatal")
+                raise Fatal(loss.reason)
+
+            # Report the interruption before sleeping, so the widget leaves
+            # "connected" immediately but keeps its browser visible.
+            self._set_state("connecting")
+            delay = min(retry_delay, remaining)
+            log.info("connection lost; retrying in %.1f seconds (%.1f seconds "
+                     "left)", delay, remaining)
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), delay)
+            except asyncio.TimeoutError:
+                pass
+            if self._stop_event.is_set():
+                self._set_state("offline")
+                return
+            retry_delay = min(retry_delay * 2, self.retry_max_delay)
+
+    async def _connect_once(self) -> _ConnectionLoss | None:
+        """Dial, handshake, and serve frames until this connection ends.
+
+        Return a classified loss, or None when stop() ended the connection.
         """
         log.info("connecting to %s", self.ws_url)
         async with connect(
@@ -195,17 +281,9 @@ class RelayClient:
                 self._ws = None
                 await self._stop_all()
             if not self._stop_event.is_set():
-                # The connection ended without the user asking for it: that
-                # is a loss -- often the relay says why it closed (e.g. 4001
-                # "another agent connected"), otherwise it was a network
-                # error -- and the run must end fatally rather than
-                # reconnect automatically.
-                if ws.close_code is not None and ws.close_reason:
-                    return (f"The relay closed the connection ({ws.close_code}: "
-                            f"{ws.close_reason}).")
-                if ws.close_code not in (None, 1000, 1001, 1006):
-                    return f"The relay closed the connection (code {ws.close_code})."
-                return "Connection to the relay was lost."
+                # Preserve the close code: in particular, 4001 means that
+                # another agent took over and must never be retried.
+                return _close_loss(ws.close_code, ws.close_reason)
         return None  # stop() ended the connection: a clean exit, not a loss
 
     # -- frame handling ------------------------------------------------------

@@ -41,19 +41,20 @@ User-facing state machine (see ``RelayWidget.state`` / ``state_changed``)::
     needs_pairing --Cancel--> disconnected
     connected     --Disconnect--> disconnected
     connected     --Disconnect & Unpair--> disconnected (credentials removed)
-    connecting/connected --connection lost--> fatal
-    connecting/connected --relay rejects device--> fatal
+    connected --transient loss--> connecting (retries for up to 10 s)
+    connecting/connected --permanent loss/retry exhausted--> fatal
     fatal --Connect--> connecting
 
 The three primary user states are DISCONNECTED / NEEDS_PAIRING / CONNECTED.
-The "fatal" state (the connection was lost, e.g. because another agent
-connected or because of a network error) mirrors the "disconnected" state --
-Connect retries, Unpair works while paired -- except that its status text
-explains what happened; the agent never reconnects automatically from it.
-While the widget is in the "fatal" state, the chat is replaced in place by
-a "please reconnect" notice (see RelayWidget._refresh): the browser stays
-loaded, merely hidden, so the chat is exactly where it was once the user
-reconnects.
+A transient loss after a successful connection reuses the "connecting" state
+while the client retries for up to RECONNECT_WINDOW seconds; the chat stays
+visible throughout. A permanent loss (including replacement by another
+agent) or an exhausted retry window enters "fatal". The fatal state mirrors
+"disconnected" -- Connect retries, Unpair works while paired -- except that
+its status text explains what happened. While fatal, the chat is replaced in
+place by a "please reconnect" notice (see RelayWidget._refresh): the browser
+stays loaded, merely hidden, so the chat is exactly where it was once the
+user reconnects.
 
 Next to the manual flow above, the widget embeds the chat application itself
 (LibreChat/SigmundAI) as a browser above its controls (``ChatBrowser``, see
@@ -76,8 +77,9 @@ browser.py). The chat then drives the state machine automatically:
     logout         -> Disconnect & Unpair locally, controls hidden again
     Disconnect     -> agent stops; pairing and chat login are kept
     Disconnect & Unpair -> pairing is deleted and the chat is logged out
-    connection lost -> the chat is replaced in place by a "please reconnect"
-                     notice; Connect brings the chat back where it was
+    transient loss -> the chat stays visible while the client retries
+    permanent loss/retry exhausted -> the chat is replaced by a "please
+                     reconnect" notice; Connect brings it back where it was
 """
 import asyncio
 import json
@@ -115,6 +117,10 @@ CHAT_LINK = '<a href="https://chat.sigmundai.eu">chat.sigmundai.eu</a>'
 
 # The chat application embedded in the widget's browser, as a plain URL.
 DEFAULT_CHAT_URL = "https://chat.sigmundai.eu"
+
+# Retry only transient interruptions of an established connection. Permanent
+# relay decisions (notably 4001, replaced by another agent) never retry.
+RECONNECT_WINDOW = 10.0
 
 # The states the widget can be in. The three primary user states are
 # "disconnected", "needs_pairing" and "connected"; the rest are auxiliary.
@@ -945,7 +951,8 @@ class RelayWidget(QWidget):
             self._code_edit.setFocus()
             return
         client = RelayClient(
-            self._relay_url, self._credentials["device_token"], self._providers)
+            self._relay_url, self._credentials["device_token"], self._providers,
+            reconnect_window=RECONNECT_WINDOW)
         thread = _AgentThread(client, self)
         thread.state_changed.connect(self._on_thread_state)
         thread.log_message.connect(self._append_log)
@@ -1103,7 +1110,10 @@ class RelayWidget(QWidget):
         if state == "online":
             self._set_state("connected")
         elif state == "connecting":
-            if self._state in ("disconnected", "needs_pairing"):
+            # "connected" -> "connecting" is an automatic retry after a
+            # transient loss. _refresh() keeps the browser visible in this
+            # state, unlike in "fatal".
+            if self._state in ("disconnected", "needs_pairing", "connected"):
                 self._set_state("connecting")
         elif state == "fatal":
             # The connection was lost and the agent does not reconnect: show

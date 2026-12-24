@@ -994,6 +994,64 @@ def test_close_shuts_the_browser_down(qapp, tmp_path, monkeypatch):
     assert w._browser.shutdown_called
 
 
+# -- transient connection recovery -------------------------------------------
+
+
+def test_transient_retry_keeps_browser_visible(qapp, tmp_path, monkeypatch):
+    """An established connection that drops enters connecting, not fatal.
+
+    The embedded chat remains visible throughout the retry window; only a
+    permanent failure or an exhausted window shows the reconnect notice.
+    """
+    credentials = {"relay": "http://relay.test", "device_id": "dev1",
+                   "device_token": "tok"}
+    w = _browser_widget(qapp, tmp_path, monkeypatch, credentials=credentials,
+                        auto_pair=False)
+    try:
+        w._browser.emit_login(True)
+        w._on_thread_state("online")
+        assert w.state == "connected"
+        assert w._browser_stack.currentWidget() is w._browser
+
+        w._on_thread_state("connecting")  # client started its retry backoff
+        assert w.state == "connecting"
+        assert w._browser_stack.currentWidget() is w._browser
+        assert not w._reconnect_page.isVisibleTo(w._browser_stack)
+        assert w._connect_btn.text() == "Disconnect"  # retries can be cancelled
+
+        w._on_thread_state("online")
+        assert w.state == "connected"
+        assert w._browser_stack.currentWidget() is w._browser
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_widget_enables_ten_second_reconnect_window(qapp, tmp_path,
+                                                     monkeypatch):
+    import mcp_relay.agent.widget as widget_mod
+
+    seen = {}
+    real_client = widget_mod.RelayClient
+
+    class RecordingClient(real_client):
+        def __init__(self, *args, **kwargs):
+            seen.update(kwargs)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(widget_mod, "RelayClient", RecordingClient)
+    credentials = {"relay": "http://relay.test", "device_id": "dev1",
+                   "device_token": "tok"}
+    w = _browser_widget(qapp, tmp_path, monkeypatch, credentials=credentials,
+                        auto_pair=False)
+    try:
+        w._browser.emit_login(True)
+        assert seen["reconnect_window"] == 10.0
+    finally:
+        w.close()
+        w.deleteLater()
+
+
 # -- the "please reconnect" notice (a lost connection) ----------------------
 
 

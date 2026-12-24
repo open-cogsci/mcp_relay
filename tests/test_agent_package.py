@@ -562,8 +562,8 @@ def test_client_open_frame_for_unknown_or_unconfigured_server_sends_closed():
 
 
 def test_run_forever_goes_fatal_and_never_reconnects(monkeypatch):
-    """Any lost connection must END run_forever rather than retry: state
-    "fatal" plus a user-presentable Fatal, with exactly one connect attempt.
+    """By default, a lost connection must END run_forever rather than retry:
+    state "fatal" plus a user-presentable Fatal, with one connect attempt.
 
     Regression: run_forever used to be a backoff loop that swallowed every
     error (including Fatal), so a replaced agent kept silently reconnecting.
@@ -574,7 +574,7 @@ def test_run_forever_goes_fatal_and_never_reconnects(monkeypatch):
 
     async def fake_connect(self):
         attempts.append(1)
-        return "lost"
+        return client_mod._ConnectionLoss("lost", True)
 
     monkeypatch.setattr(client_mod.RelayClient, "_connect_once", fake_connect)
 
@@ -582,6 +582,135 @@ def test_run_forever_goes_fatal_and_never_reconnects(monkeypatch):
         asyncio.run(RelayClient("http://x/", "tok",
                                 {"hello": StdioServerProvider("hello", ["true"])}).run_forever())
     assert len(attempts) == 1  # never reconnected
+
+
+def _retry_client(states=None, window=10.0):
+    """A widget-configured client with short, deterministic test backoff."""
+    client = RelayClient(
+        "http://x/", "tok", {"hello": StdioServerProvider("hello", ["true"])},
+        on_state=states.append if states is not None else None,
+        reconnect_window=window)
+    client.retry_initial_delay = 0.01
+    client.retry_max_delay = 0.02
+    return client
+
+
+def test_transient_loss_retries_and_recovers_after_online(monkeypatch):
+    """The widget's opt-in policy retries an established connection."""
+    import mcp_relay.agent.client as client_mod
+
+    attempts = 0
+
+    async def fake_connect(self):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            self._set_state("online")
+            return client_mod._close_loss(1006, "")
+        self._set_state("online")
+        await self._stop_event.wait()
+        return None
+
+    monkeypatch.setattr(client_mod.RelayClient, "_connect_once", fake_connect)
+
+    async def main():
+        states = []
+        client = _retry_client(states)
+        task = asyncio.create_task(client.run_forever())
+        for _ in range(100):
+            await asyncio.sleep(0.005)
+            if attempts >= 2:
+                break
+        assert attempts >= 2
+        await client.stop()
+        await task
+        assert states == ["connecting", "online", "connecting", "online",
+                          "offline"]
+
+    asyncio.run(main())
+
+
+def test_initial_connection_failure_is_not_retried(monkeypatch):
+    """Enabling recovery must not change initial pairing/connection flows."""
+    import mcp_relay.agent.client as client_mod
+
+    attempts = []
+
+    async def fake_connect(self):
+        attempts.append(1)
+        return client_mod._ConnectionLoss("offline", True)
+
+    monkeypatch.setattr(client_mod.RelayClient, "_connect_once", fake_connect)
+    with pytest.raises(Fatal, match="offline"):
+        asyncio.run(_retry_client().run_forever())
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("code", [4001, 4400, 4401, 4403])
+def test_permanent_relay_close_is_not_retried(monkeypatch, code):
+    """Takeover, bad hello, and rejected/revoked devices fail immediately."""
+    import mcp_relay.agent.client as client_mod
+
+    attempts = []
+
+    async def fake_connect(self):
+        attempts.append(1)
+        self._set_state("online")
+        return client_mod._close_loss(code, "permanent")
+
+    monkeypatch.setattr(client_mod.RelayClient, "_connect_once", fake_connect)
+    with pytest.raises(Fatal, match=str(code)):
+        asyncio.run(_retry_client().run_forever())
+    assert len(attempts) == 1
+
+
+def test_transient_retry_window_expires(monkeypatch):
+    """Repeated abnormal closures eventually use the existing Fatal path."""
+    import mcp_relay.agent.client as client_mod
+
+    attempts = []
+
+    async def fake_connect(self):
+        attempts.append(1)
+        if len(attempts) == 1:
+            self._set_state("online")  # only the initial connection succeeds
+        return client_mod._close_loss(1006, "")
+
+    monkeypatch.setattr(client_mod.RelayClient, "_connect_once", fake_connect)
+    with pytest.raises(Fatal, match="lost"):
+        asyncio.run(_retry_client(window=0.035).run_forever())
+    assert 2 <= len(attempts) <= 4
+
+
+def test_stop_interrupts_retry_backoff(monkeypatch):
+    """Disconnect/logout does not have to wait for the backoff to finish."""
+    import mcp_relay.agent.client as client_mod
+
+    attempts = 0
+
+    async def fake_connect(self):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            self._set_state("online")
+        return client_mod._close_loss(1006, "")
+
+    monkeypatch.setattr(client_mod.RelayClient, "_connect_once", fake_connect)
+
+    async def main():
+        states = []
+        client = _retry_client(states)
+        client.retry_initial_delay = 60
+        task = asyncio.create_task(client.run_forever())
+        for _ in range(100):
+            await asyncio.sleep(0.005)
+            if "connecting" in states[1:]:
+                break
+        await asyncio.wait_for(client.stop(), 0.2)
+        await asyncio.wait_for(task, 0.2)
+        assert states[-1] == "offline"
+
+    asyncio.run(main())
 
 
 def test_stop_is_the_only_clean_exit(monkeypatch):
