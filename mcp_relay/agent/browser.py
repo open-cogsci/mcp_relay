@@ -290,7 +290,22 @@ class ChatBrowser(QWidget):
         if query.queryItemValue(EMBED_PARAM) != EMBED_VALUE:
             query.addQueryItem(EMBED_PARAM, EMBED_VALUE)
             entry.setQuery(query)
-        self._view.load(entry)
+        # Keep the complete entry URL, including the embedding marker, so the
+        # widget can return to it without losing the pairing bridge.
+        self._initial_url = QUrl(entry)
+        self._view.load(self._initial_url)
+
+    # -- navigation -----------------------------------------------------------
+
+    def load_initial_url(self) -> None:
+        """Navigate back to the initial embedded chat URL.
+
+        This is deliberately not QWebEngineView.reload(), which would reload
+        the current URL instead. The page and persistent profile are retained:
+        no cookies, storage, login, pairing, or relay state are reset here.
+        """
+        if self._view is not None:
+            self._view.load(self._initial_url)
 
     # -- sizing -------------------------------------------------------------
 

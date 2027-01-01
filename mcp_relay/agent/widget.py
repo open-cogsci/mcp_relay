@@ -80,6 +80,12 @@ browser.py). The chat then drives the state machine automatically:
     transient loss -> the chat stays visible while the client retries
     permanent loss/retry exhausted -> the chat is replaced by a "please
                      reconnect" notice; Connect brings it back where it was
+    Reload         -> returns the browser to its initial embedded chat URL,
+                     without resetting pairing or the relay connection
+    Hide controls  -> while connected, replaces the full controls with one
+                     Show controls button; leaving the connected state always
+                     restores the full controls, and compact mode is not
+                     persisted across application restarts
 """
 import asyncio
 import json
@@ -95,7 +101,7 @@ from qtpy.QtCore import (QMetaObject, QObject, QSize, Qt, QThread, QTimer,
 from qtpy.QtGui import QPalette
 from qtpy.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
                             QLineEdit, QMessageBox, QPushButton, QSizePolicy,
-                            QStackedWidget, QVBoxLayout, QWidget)
+                            QStackedWidget, QToolButton, QVBoxLayout, QWidget)
 
 from .browser import ChatBrowser
 from .client import Fatal, RelayClient
@@ -108,7 +114,10 @@ ICONS = {
     'disconnect': 'mdi6.stop',
     'unpair': 'mdi6.close',
     'reconfigure': 'mdi6.cog',
-    'configure': 'mdi6.folder-cog'
+    'configure': 'mdi6.folder-cog',
+    'reload': 'mdi6.refresh',
+    'hide_controls': 'mdi6.window-minimize',
+    'show_controls': 'mdi6.window-maximize'
 }
 
 # The remote chat application the relay connects to, as one marked-up link;
@@ -494,6 +503,12 @@ class RelayWidget(QWidget):
     default) disables the automatic pairing request for embedding
     applications that want manual code entry only.
 
+    While connected, Hide controls switches to a compact view containing only
+    a full-width Show controls button. This is session-local: every state
+    other than ``connected`` restores the full controls, reconnecting does not
+    restore compact mode automatically, and application restarts start with
+    the full controls.
+
     Emits ``state_changed(str)`` with one of ``STATES`` whenever the
     user-facing state changes; read the current one via ``.state``.
     """
@@ -536,6 +551,9 @@ class RelayWidget(QWidget):
         self._thread: _AgentThread | None = None
         self._credentials: dict | None = None
         self._state = "disconnected"
+        # Compact controls are deliberately not persisted. _refresh() clears
+        # this flag whenever the widget is not in the connected state.
+        self._controls_hidden = False
         self._stop_requested = False
         self._pairing_in_flight = False  # a pairing redemption is running
         self._auto_pairing = False  # the current redemption was auto-detected
@@ -619,8 +637,8 @@ class RelayWidget(QWidget):
         self._layout.addWidget(self._browser_stack, 1)
 
         # The widget's own controls, grouped in one container so they can be
-        # hidden as a whole while the user is not logged into the chat (then
-        # only the chat is visible, see _refresh).
+        # hidden as a whole while the user is not logged into the chat or has
+        # selected compact controls (see _update_controls_visibility).
         self._controls_container = QWidget()
         controls = QVBoxLayout(self._controls_container)
         controls.setContentsMargins(0, 0, 0, 0)
@@ -679,10 +697,37 @@ class RelayWidget(QWidget):
         btn_row.addWidget(self._connect_btn)
         btn_row.addWidget(self._cancel_btn)
         btn_row.addWidget(self._action_btn)
+        btn_row.addStretch(1)
+
+        self._reload_btn = QToolButton()
+        self._reload_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self._reload_btn.setIcon(qta.icon(ICONS['reload']))
+        self._reload_btn.setToolTip("Reload chat")
+        self._reload_btn.setAccessibleName("Reload chat")
+        self._reload_btn.clicked.connect(self._on_reload_clicked)
+        btn_row.addWidget(self._reload_btn)
+
+        self._hide_controls_btn = QToolButton()
+        self._hide_controls_btn.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self._hide_controls_btn.setIcon(qta.icon(ICONS['hide_controls']))
+        self._hide_controls_btn.setToolTip("Hide controls")
+        self._hide_controls_btn.setAccessibleName("Hide controls")
+        self._hide_controls_btn.clicked.connect(self._on_hide_controls_clicked)
+        btn_row.addWidget(self._hide_controls_btn)
         controls.addLayout(btn_row)
         controls.addStretch()
 
         self._layout.addWidget(self._controls_container)
+
+        # A sibling of the full controls, rather than a child: hiding the
+        # latter must leave this single compact-mode button available.
+        self._show_controls_btn = QPushButton("Show controls")
+        self._show_controls_btn.setIcon(qta.icon(ICONS['show_controls']))
+        self._show_controls_btn.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._show_controls_btn.clicked.connect(self._on_show_controls_clicked)
+        self._layout.addWidget(self._show_controls_btn)
 
     def _build_reconnect_page(self) -> QWidget:
         """The page that stands in for the chat while the connection is lost:
@@ -749,9 +794,19 @@ class RelayWidget(QWidget):
         self._browser_stack.setCurrentWidget(
             self._reconnect_page if state == "fatal" else self._browser)
 
-        # While the user is not logged into the chat, only the chat is shown:
-        # the controls appear again together with the login.
-        self._controls_container.setVisible(self._browser.logged_in)
+        # Compact mode exists only during one continuous stay in the connected
+        # state. In particular, a transient retry and a later reconnection
+        # both start again with the full controls.
+        if state != "connected":
+            self._controls_hidden = False
+        self._update_controls_visibility()
+        # In the fatal state the browser is hidden behind the reconnect notice,
+        # so reloading it would appear to do nothing. Connect remains the way
+        # back to the visible chat in that state.
+        self._reload_btn.setEnabled(state != "fatal")
+        self._reload_btn.setToolTip(
+            "Reload chat" if state != "fatal"
+            else "Reconnect before reloading the chat")
         # The chat is scraped for pairing codes exactly while one is needed.
         self._browser.set_scanning(state == "needs_pairing")
         # The reconfigure rows reflect the providers' current configuration.
@@ -791,6 +846,37 @@ class RelayWidget(QWidget):
                 and self._browser.logged_in
                 and self._auto_pair_phase == "idle"):
             self._start_auto_pair()
+
+    def _update_controls_visibility(self) -> None:
+        """Apply login state and the session-local compact-controls choice.
+
+        Logged-out behavior is unchanged: neither controls container is shown.
+        Compact mode is possible only while connected; every other state uses
+        the full controls (and _refresh() clears the compact-mode flag).
+        """
+        logged_in = self._browser.logged_in
+        connected = self._state == "connected"
+        compact = logged_in and connected and self._controls_hidden
+        self._controls_container.setVisible(logged_in and not compact)
+        self._show_controls_btn.setVisible(compact)
+        self._hide_controls_btn.setVisible(
+            logged_in and connected and not compact)
+
+    def _on_reload_clicked(self) -> None:
+        """Return only the browser to its initial URL; keep the agent state."""
+        self._browser.load_initial_url()
+
+    def _on_hide_controls_clicked(self) -> None:
+        """Enter compact mode, but only during an established connection."""
+        if self._state != "connected":
+            return
+        self._controls_hidden = True
+        self._update_controls_visibility()
+
+    def _on_show_controls_clicked(self) -> None:
+        """Leave compact mode without changing the connection or browser."""
+        self._controls_hidden = False
+        self._update_controls_visibility()
 
     def _on_args_changed(self, name: str) -> None:
         """A provider's start arguments were resolved or invalidated (usually

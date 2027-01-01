@@ -44,7 +44,11 @@ class _FakeChatBrowser(QWidget):
         self.logout_calls = 0  # logout() invocations that actually ran
         self.shutdown_called = False
         self.pairing_requests = 0  # request_pairing_code() invocations
+        self.initial_url_loads = 0  # load_initial_url() invocations
         self._pairing_callbacks = []  # the widget's result handlers
+
+    def load_initial_url(self) -> None:
+        self.initial_url_loads += 1
 
     def set_scanning(self, scanning: bool) -> None:
         self.scanning = bool(scanning)
@@ -428,6 +432,151 @@ def test_connected_status_lists_supported_servers(qapp, tmp_path, monkeypatch):
         # other states show no server list
         w._state = "disconnected"
         assert "supported" not in w._status_text()
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+# -- reload and compact controls -------------------------------------------------
+
+
+def test_reload_returns_to_initial_url_without_resetting_agent_state(
+        qapp, tmp_path, monkeypatch):
+    """Reload is browser navigation, not Disconnect, logout, or Unpair."""
+    credentials = {"relay": "http://relay.test", "device_id": "dev1",
+                   "device_token": "tok"}
+    w = _browser_widget(qapp, tmp_path, monkeypatch, credentials=credentials)
+    try:
+        w._browser.emit_login(True)
+        w._on_thread_state("online")
+        w._providers["files"].resolve_args()
+        w._set_state("fatal")
+        assert not w._reload_btn.isEnabled()
+        w._set_state("connected")
+        assert w._reload_btn.isEnabled()
+
+        w._reload_btn.click()
+        assert w._browser.initial_url_loads == 1
+        assert w.state == "connected"
+        assert w._credentials == credentials
+        assert w._browser.logged_in
+        assert w._browser.logout_calls == 0
+        assert w._providers["files"].args_resolved
+        assert (tmp_path / "creds.json").exists()
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_compact_controls_only_while_connected_and_reset_on_state_change(
+        qapp, tmp_path, monkeypatch):
+    """Hide is offered only while connected; every other state is full again.
+
+    Compact mode is deliberately session-local: leaving connected clears it,
+    and a later reconnection requires another explicit Hide controls click.
+    """
+    w = _browser_widget(qapp, tmp_path, monkeypatch)
+    try:
+        assert not w._show_controls_btn.isVisibleTo(w)
+        assert not w._hide_controls_btn.isVisibleTo(w)  # logged out
+        w._browser.emit_login(True)
+        assert w.state == "needs_pairing"
+        assert w._controls_container.isVisibleTo(w)
+        assert not w._hide_controls_btn.isVisibleTo(w)
+        assert w._reload_btn.isVisibleTo(w._controls_container)
+
+        # A programmatic attempt cannot bypass the connected-state guard.
+        w._on_hide_controls_clicked()
+        assert not w._controls_hidden
+        assert w._controls_container.isVisibleTo(w)
+
+        w._set_state("connected")
+        assert w._hide_controls_btn.isVisibleTo(w._controls_container)
+        w._hide_controls_btn.click()
+        assert w._controls_hidden
+        assert not w._controls_container.isVisibleTo(w)
+        assert w._show_controls_btn.isVisibleTo(w)
+        assert w.state == "connected"  # hiding is purely presentational
+
+        w._show_controls_btn.click()
+        assert not w._controls_hidden
+        assert w._controls_container.isVisibleTo(w)
+        assert not w._show_controls_btn.isVisibleTo(w)
+        assert w._hide_controls_btn.isVisibleTo(w._controls_container)
+
+        w._hide_controls_btn.click()
+        assert w._show_controls_btn.isVisibleTo(w)
+        w._set_state("connecting")  # e.g. a transient connection retry
+        assert not w._controls_hidden
+        assert w._controls_container.isVisibleTo(w)
+        assert not w._show_controls_btn.isVisibleTo(w)
+        assert not w._hide_controls_btn.isVisibleTo(w)
+
+        w._set_state("connected")
+        assert w._controls_container.isVisibleTo(w)
+        assert w._hide_controls_btn.isVisibleTo(w._controls_container)
+        assert not w._show_controls_btn.isVisibleTo(w)
+        assert not w._controls_hidden
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_compact_controls_reset_for_every_non_connected_state(
+        qapp, tmp_path, monkeypatch):
+    """Needs-pairing, disconnected, and fatal all restore full controls."""
+    w = _browser_widget(qapp, tmp_path, monkeypatch)
+    try:
+        w._browser.emit_login(True)
+        for state in ("disconnected", "needs_pairing", "fatal"):
+            w._set_state("connected")
+            w._hide_controls_btn.click()
+            assert w._show_controls_btn.isVisibleTo(w)
+            w._set_state(state)
+            assert not w._controls_hidden
+            assert w._controls_container.isVisibleTo(w)
+            assert not w._show_controls_btn.isVisibleTo(w)
+            assert not w._hide_controls_btn.isVisibleTo(w)
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_compact_controls_start_full_and_expand_browser(qapp, tmp_path,
+                                                         monkeypatch):
+    """A new widget starts full, and compact mode gives the browser the space.
+
+    The Show controls button spans the bottom row, rather than retaining the
+    width of the former connection buttons.
+    """
+    w = _browser_widget(qapp, tmp_path, monkeypatch)
+    try:
+        w.show()
+        w.resize(600, 700)
+        w._browser.emit_login(True)
+        w._set_state("connected")
+        _pump(qapp, 0.2)
+        assert not w._controls_hidden  # no persisted compact-mode preference
+        full_browser_height = w._browser_stack.height()
+        full_controls_height = w._controls_container.height()
+
+        w._hide_controls_btn.click()
+        _pump(qapp, 0.2)
+        assert w._browser_stack.height() > full_browser_height
+        assert w._show_controls_btn.width() == w._controls_container.width()
+        # The button fills the layout's content row; the remaining width is
+        # the layout's outer margin, not unused space in the row.
+        margins = w._layout.contentsMargins()
+        available_width = (w.width() - margins.left() - margins.right())
+        assert w._show_controls_btn.width() == available_width
+        assert w._show_controls_btn.text() == "Show controls"
+        assert not w._reload_btn.text() and not w._hide_controls_btn.text()
+        assert w._show_controls_btn.height() < full_controls_height
+
+        w._show_controls_btn.click()
+        _pump(qapp, 0.2)
+        assert w._browser_stack.height() == full_browser_height
+        assert w._controls_container.height() == full_controls_height
     finally:
         w.close()
         w.deleteLater()
@@ -828,6 +977,35 @@ def test_extract_pairing_codes_document_order_and_alphabet():
     # a half-streamed code does not match yet
     assert extract_pairing_codes("K7QM-2XP") == []
     assert extract_pairing_codes("") == []
+
+
+def test_load_initial_url_preserves_embed_marker():
+    """Reload targets the original embedded entry URL, not the current page.
+
+    Use a fake view so this checks navigation semantics without Chromium or a
+    network connection. In particular, losing embed=relay would disable the
+    pairing bridge after a reload.
+    """
+    from types import SimpleNamespace
+
+    from qtpy.QtCore import QUrl
+    from mcp_relay.agent.browser import ChatBrowser, EMBED_PARAM, EMBED_VALUE
+
+    class View:
+        def __init__(self):
+            self.urls = []
+
+        def load(self, url):
+            self.urls.append(QUrl(url))
+
+    initial_url = QUrl("https://chat.example.test/?embed=relay")
+    browser = SimpleNamespace(_view=View(), _initial_url=initial_url)
+    ChatBrowser.load_initial_url(browser)
+    assert browser._view.urls == [initial_url]
+    assert browser._view.urls[0].query() == f"{EMBED_PARAM}={EMBED_VALUE}"
+
+    browser._view = None  # safe after ChatBrowser.shutdown()
+    ChatBrowser.load_initial_url(browser)
 
 
 def test_browser_states_sane_size_hints():
